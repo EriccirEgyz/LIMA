@@ -128,7 +128,8 @@ omniarl:
   envs_per_worker: 4
   env_seed: 42
   tool_timeout_seconds: 60
-  max_assistant_turns: 200
   max_tool_calls: 200
-  max_new_tokens_per_turn: 4096
-  max_tool_response_tokens: 4096
+  # Optional positive limits; null leaves only the total token and tool-call budgets.
+  max_assistant_turns: null
+  max_new_tokens_per_turn: null
+  max_tool_response_tokens: null

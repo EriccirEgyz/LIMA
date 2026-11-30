@@ -100,7 +100,18 @@ bash OmniaRL/run_dag_s.sh
 默认是 4 个任务 × 每题 8 条采样、2 次训练更新、学习率 `1e-6`、KL 系数 `0.001`。
 这是小规模验收配置，尚未针对本机 GPU 和长轨迹做显存/吞吐调优。
 上下文预算为 16,384 prompt + 24,576 response = 40,960，response 包含工具观察；
-单次生成最多 4,096 tokens，每题最多 200 次工具调用。
+每题最多 200 次工具调用。默认不再单独限制单次生成长度、单条工具返回长度或
+assistant 轮数；每次生成最多使用剩余总 token 预算，工具返回完整保留。
+如果完整工具观察无法在总 response 预算内放入并继续生成，任务以
+`MAX_RESPONSE_TOKENS` 结束，按已执行动作的实际状态评分，不向模型注入部分观察。
+
+`omniarl.max_new_tokens_per_turn`、`omniarl.max_tool_response_tokens` 和
+`omniarl.max_assistant_turns` 默认均为 `null`，也可显式设置正整数启用额外限制；
+`0`、负数和其他非整数值会报错。例如，在命令行追加
+`omniarl.max_new_tokens_per_turn=10000` 可选择与当前独立 OmniaBench FC 相同的
+单次生成上限，但这不代表整个训练和评测协议已经对齐。
+显式单轮限制耗尽且模型未输出 EOS 时，整条任务以 `MAX_TURN_TOKENS` 结束；
+显式工具返回限制只保留前指定数量的内容 tokens，并附截断提示。
 
 通过命令行覆盖配置，例如 `data.train_batch_size=8 actor_rollout_ref.actor.ppo_mini_batch_size=8`。
 增加 `trainer.total_training_steps` 时需保证 `trainer.total_epochs` 足够提供相应批次。
@@ -120,6 +131,67 @@ python -B -m OmniaRL.summarize /path/to/run/trajectories --group-size 8
 该版本的 verl 要求构造 validation Dataset，配置暂用训练文件满足初始化，
 并明确关闭验证。若开启验证，需要另行提供经 SFT 历史和任务/环境来源审查的独立数据。
 使用 route4 训练后的 route4 分数只能作为训练内诊断，不作为未见任务泛化成绩。
+
+## Qwen3-8B 启动脚本与训练/验证数据
+
+`verl_omniarl/run_qwen3_8b.sh` 按旧 EnvFactory 启动脚本的结构集中列出参数，
+再调用上面的公共入口选择新源码和 `gyz_rl`。旧 `LIMA/verl/run_qwen3_8b.sh` 保留原样。
+
+| 参数 | Qwen3-8B 脚本默认值 |
+| --- | --- |
+| 算法 / 学习率 / KL loss 系数 | GRPO / `1e-6` / `0.001` |
+| 任务 batch / PPO mini-batch / 每题采样数 | `32` / `8` / `8` |
+| 训练采样温度 / rollout TP | `0.7` / `1` |
+| prompt / 总 response 预算 | `16384` / `24576` |
+| 工具调用上限 | `200` |
+| 单轮生成 / 单条工具返回 / assistant 轮数额外上限 | 均为 `null`，默认关闭 |
+| SGLang 显存比例 / actor 参数和优化器 offload | `0.6` / 开启 |
+| epochs / 总步数 / 保存间隔 | `10` / 按 epochs 计算 / 每 `20` 步 |
+| 验证 | 未指定 `VAL_FILE` 时关闭 |
+
+这些是待做 GPU 验收的起始参数。完整 DAG-S 轨迹需要容纳多次工具调用，
+因此没有照搬旧脚本的 response `8192`；旧 batch `256` 大于目前的200题，
+会使 `drop_last=True` 的训练 loader 为空。当前200题、batch32时每 epoch 有6个完整批次，
+10 epochs 为60次训练迭代；每个 epoch 的8条尾批样本会被丢弃，开启 shuffle 后每轮重排。
+该脚本显式覆盖公共 YAML 的“两步验收”上限，按完整 epochs 配置运行。
+
+从 `LIMA/verl_omniarl` 执行，先只检查配置（不需要模型、裁判凭证或 GPU）：
+
+```bash
+bash run_qwen3_8b.sh --cfg job --resolve
+```
+
+实际运行前设置 `MODEL_PATH`、`CUDA_VISIBLE_DEVICES` 及上述三个 `OMNIARL_JUDGE_*` 环境变量。
+GPU 数默认按 `CUDA_VISIBLE_DEVICES` 推导；也可显式设 `NGPUS_PER_NODE`。
+初次真实验收仍建议先运行两步：
+
+```bash
+bash run_qwen3_8b.sh \
+  data.train_batch_size=8 actor_rollout_ref.actor.ppo_mini_batch_size=8 \
+  trainer.total_training_steps=2 trainer.save_freq=1
+```
+
+验收后使用 `bash run_qwen3_8b.sh` 运行脚本配置的训练周期。
+也可在脚本顶部调整参数，或用最后面的 Hydra 参数覆盖。
+
+当前数据配置如下：
+
+- **训练**：`LIMA/data/rl/dag_s/train.json`，包含200道完整任务、166个 env_id。
+  每次在线生成新轨迹并计算 rubric reward，输入不是教师轨迹的单步切片。
+- **验证**：尚未划出独立验证集。未指定 `VAL_FILE` 时，`val_files` 仅以训练文件占位，
+  `val_before_train=false`、`test_freq=-1`，不会实际执行验证。
+- **启用验证**：先准备任务不重叠的两份完整任务 JSON，再同时指定 `TRAIN_FILE` 和 `VAL_FILE`。
+  设置后默认训练前验证一次、每5步验证一次，每题生成1条轨迹、温度0，按同一 rubric 评分。
+  不要只指定 `VAL_FILE`，却继续使用包含所有200题的训练文件。
+
+```bash
+TRAIN_FILE=/path/to/train_split.json VAL_FILE=/path/to/val_split.json \
+  bash run_qwen3_8b.sh
+```
+
+如需衡量未见环境泛化，划分时按环境分组，必要时结合环境源码/任务来源检查近重复；
+还需对照选定初始模型的 SFT 数据。仅从 RL 训练中留出，不能证明该任务或环境在 SFT 中未见。
+本次没有自动划分或修改任何任务数据，脚本也不自动完成数据重叠和 SFT 泄漏审查。
 
 ## 上游差异
 

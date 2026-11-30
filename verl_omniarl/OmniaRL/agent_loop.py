@@ -67,6 +67,13 @@ def observation_tokens(tokenizer, messages: list[dict], template_kwargs: dict, l
     return tokenizer.encode(separator + rendered[len(prefix):], add_special_tokens=False)
 
 
+def _optional_positive_limit(config, name: str) -> int | None:
+    value = config.get(name)
+    if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 1):
+        raise ValueError(f"omniarl.{name} must be null or a positive integer")
+    return value
+
+
 class DagSAgentLoop(AgentLoopBase):
     async def run(self, sampling_params: dict, **kwargs) -> AgentLoopOutput:
         cfg = self.config.omniarl
@@ -107,18 +114,21 @@ class DagSAgentLoop(AgentLoopBase):
         max_context = int(rollout.prompt_length) + max_response
         rollout_id = uuid4().hex
         tool_count = tool_errors = assistant_turns = observation_truncations = 0
-        reason, truncated = "MAX_ASSISTANT_TURNS", True
+        reason, truncated = "MAX_RESPONSE_TOKENS", True
         metrics = {"generate_sequences": 0.0, "tool_calls": 0.0}
-        max_turns, max_calls = int(cfg.max_assistant_turns), int(cfg.max_tool_calls)
-        if min(max_turns, max_calls, int(cfg.max_new_tokens_per_turn), int(cfg.max_tool_response_tokens)) < 1:
-            raise ValueError("DAG-S trajectory budgets must be positive")
+        max_calls = int(cfg.max_tool_calls)
+        if max_calls < 1:
+            raise ValueError("omniarl.max_tool_calls must be positive")
+        max_turns = _optional_positive_limit(cfg, "max_assistant_turns")
+        max_turn_tokens = _optional_positive_limit(cfg, "max_new_tokens_per_turn")
+        max_observation_tokens = _optional_positive_limit(cfg, "max_tool_response_tokens")
         async with AsyncEnvSession(task, str(cfg.runtime_root), int(cfg.env_seed), float(cfg.tool_timeout_seconds)) as env:
-            for _ in range(max_turns):
+            while max_turns is None or assistant_turns < max_turns:
                 remaining = min(max_response - len(response_ids), max_context - len(context_ids) - 1)
                 if remaining <= 0:
                     reason = "MAX_RESPONSE_TOKENS"
                     break
-                budget = min(remaining, int(cfg.max_new_tokens_per_turn))
+                budget = remaining if max_turn_tokens is None else min(remaining, max_turn_tokens)
                 params = {**sampling_params, "max_new_tokens": budget}
                 start = time.monotonic()
                 output = await self.server_manager.generate(request_id=rollout_id, prompt_ids=list(context_ids),
@@ -175,11 +185,12 @@ class DagSAgentLoop(AgentLoopBase):
                     message = {"role": "tool", "tool_call_id": assistant["tool_calls"][index]["id"],
                                "name": call["name"], "content": observation}
                     messages.append(message)
-                    observed_tokens = self.tokenizer.encode(observation, add_special_tokens=False)
-                    if len(observed_tokens) > int(cfg.max_tool_response_tokens):
-                        observation_truncations += 1
-                        observation = self.tokenizer.decode(observed_tokens[:int(cfg.max_tool_response_tokens)])
-                        observation += "\n[Tool observation truncated]"
+                    if max_observation_tokens is not None:
+                        observed_tokens = self.tokenizer.encode(observation, add_special_tokens=False)
+                        if len(observed_tokens) > max_observation_tokens:
+                            observation_truncations += 1
+                            observation = self.tokenizer.decode(observed_tokens[:max_observation_tokens])
+                            observation += "\n[Tool observation truncated]"
                     observations.append({**message, "content": observation})
                     if result["terminated"] or result["truncated"]:
                         reason = result["info"].get("termination_reason") or "ENV_TERMINATED"
@@ -189,7 +200,7 @@ class DagSAgentLoop(AgentLoopBase):
                     if not stop:
                         reason = "MAX_TOOL_CALLS"
                     break
-                if assistant_turns >= max_turns:
+                if max_turns is not None and assistant_turns >= max_turns:
                     reason = "MAX_ASSISTANT_TURNS"
                     break
                 added = observation_tokens(self.tokenizer, observations, template_kwargs, generated)

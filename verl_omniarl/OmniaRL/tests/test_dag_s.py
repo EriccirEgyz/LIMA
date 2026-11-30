@@ -74,8 +74,8 @@ def configuration(runtime_root):
         "actor_rollout_ref": {"rollout": {"prompt_length": 4096, "response_length": 1024}},
         "reward_model": {"enable": False, "enable_resource_pool": False},
         "omniarl": {"envs_per_worker": 2, "runtime_root": runtime_root, "env_seed": 42,
-                    "tool_timeout_seconds": 15, "max_assistant_turns": 10, "max_tool_calls": 10,
-                    "max_new_tokens_per_turn": 256, "max_tool_response_tokens": 128},
+                    "tool_timeout_seconds": 15, "max_assistant_turns": None, "max_tool_calls": 10,
+                    "max_new_tokens_per_turn": None, "max_tool_response_tokens": None},
     })
 
 
@@ -203,13 +203,14 @@ class RolloutTests(unittest.IsolatedAsyncioTestCase):
             raise unittest.SkipTest("Set OMNIARL_TEST_MODEL to a local Qwen3 tokenizer")
         cls.tokenizer = AutoTokenizer.from_pretrained(model, local_files_only=True)
 
-    async def run_loop(self, replies, root, modify=None):
+    async def run_loop(self, replies, root, modify=None, task=None):
         config = configuration(root)
         if modify:
             modify(config)
         server = FakeServer(self.tokenizer, replies)
         loop = DagSAgentLoop(SimpleNamespace(config=config), server, self.tokenizer, None)
-        output = await loop.run({"logprobs": True}, omni_task=normalize_task(make_task()), uid="group")
+        output = await loop.run({"logprobs": True},
+                                omni_task=normalize_task(make_task() if task is None else task), uid="group")
         return output, server
 
     async def test_ordered_calls_and_exact_sampled_token_mask(self):
@@ -251,6 +252,119 @@ class RolloutTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(evidence["tool_calls"], 0)
         self.assertEqual(len(output.response_ids), 12)
         self.assertEqual(evidence["termination_reason"], "MAX_TURN_TOKENS")
+
+    async def test_default_allows_generation_beyond_4096_and_keeps_sampled_tokens(self):
+        long_reply = response(CREATE).replace("Plan.", "reason " * 4200, 1)
+        with tempfile.TemporaryDirectory() as root:
+            output, server = await self.run_loop([long_reply, response(final="Task Completed")], root,
+                lambda cfg: setattr(cfg.actor_rollout_ref.rollout, "response_length", 8192))
+        evidence = output.extra_fields["omni_evidence"]
+        self.assertGreater(len(server.generated[0]), 4096)
+        self.assertEqual(evidence["termination_reason"], "USER_STOP")
+        self.assertFalse(evidence["truncated"])
+        self.assertEqual(evidence["final_state"]["events"], {"e": "initial"})
+        sampled = [token for token, mask in zip(output.response_ids, output.response_mask, strict=True) if mask]
+        self.assertEqual(sampled, sum(server.generated, []))
+        self.assertLessEqual(len(output.response_ids), 8192)
+
+    async def test_default_keeps_complete_observation_beyond_4096(self):
+        task = make_task()
+        value = "record " * 4200 + "OBSERVATION_TAIL_SENTINEL"
+        task["init_config"]["events"] = {"existing": value}
+        self.assertGreater(len(self.tokenizer.encode(value, add_special_tokens=False)), 4096)
+        with tempfile.TemporaryDirectory() as root:
+            output, server = await self.run_loop([
+                response({"name": "list_events", "arguments": {}}), response(final="Task Completed")], root,
+                lambda cfg: setattr(cfg.actor_rollout_ref.rollout, "response_length", 8192), task=task)
+        evidence = output.extra_fields["omni_evidence"]
+        self.assertEqual(evidence["termination_reason"], "USER_STOP")
+        self.assertEqual(evidence["observation_truncations"], 0)
+        self.assertIn(value, self.tokenizer.decode(server.prompts[1]))
+        observed = [token for token, mask in zip(output.response_ids, output.response_mask, strict=True) if not mask]
+        self.assertIn(value, self.tokenizer.decode(observed))
+        self.assertNotIn("[Tool observation truncated]", self.tokenizer.decode(observed))
+        self.assertTrue(all(prob == 0 for prob, mask in
+                            zip(output.response_logprobs, output.response_mask, strict=True) if not mask))
+        self.assertLessEqual(len(output.response_ids), 8192)
+
+    async def test_unfitting_observation_stops_without_injecting_a_partial_result(self):
+        task = make_task()
+        task["init_config"]["events"] = {"existing": "record " * 4200 + "OBSERVATION_TAIL_SENTINEL"}
+        with tempfile.TemporaryDirectory() as root:
+            output, server = await self.run_loop([
+                response(CREATE, {"name": "list_events", "arguments": {}})], root, task=task)
+        evidence = output.extra_fields["omni_evidence"]
+        self.assertEqual(evidence["termination_reason"], "MAX_RESPONSE_TOKENS")
+        self.assertTrue(evidence["truncated"])
+        self.assertEqual(evidence["tool_calls"], 2)
+        self.assertEqual(evidence["final_state"]["events"]["e"], "initial")
+        self.assertEqual(evidence["observation_truncations"], 0)
+        self.assertEqual(len(server.prompts), 1)
+        self.assertEqual(output.response_ids, server.generated[0])
+        self.assertTrue(all(output.response_mask))
+        self.assertLessEqual(len(output.response_ids), 1024)
+
+    async def test_total_budget_never_executes_incomplete_tool_call(self):
+        with tempfile.TemporaryDirectory() as root:
+            output, _ = await self.run_loop([response(CREATE)], root,
+                lambda cfg: setattr(cfg.actor_rollout_ref.rollout, "response_length", 12))
+        evidence = output.extra_fields["omni_evidence"]
+        self.assertEqual(evidence["termination_reason"], "MAX_RESPONSE_TOKENS")
+        self.assertTrue(evidence["truncated"])
+        self.assertEqual(evidence["tool_calls"], 0)
+        self.assertEqual(evidence["final_state"]["events"], {})
+        self.assertEqual(len(output.response_ids), 12)
+
+    async def test_complete_call_at_total_budget_boundary_still_executes(self):
+        reply = response(CREATE)
+        budget = len(self.tokenizer.encode(reply, add_special_tokens=False))
+        with tempfile.TemporaryDirectory() as root:
+            output, _ = await self.run_loop([reply], root,
+                lambda cfg: setattr(cfg.actor_rollout_ref.rollout, "response_length", budget))
+        evidence = output.extra_fields["omni_evidence"]
+        self.assertEqual(evidence["termination_reason"], "MAX_RESPONSE_TOKENS")
+        self.assertTrue(evidence["truncated"])
+        self.assertEqual(evidence["tool_calls"], 1)
+        self.assertEqual(evidence["final_state"]["events"], {"e": "initial"})
+        self.assertEqual(len(output.response_ids), budget)
+        self.assertEqual(output.response_ids[-1], self.tokenizer.eos_token_id)
+
+    async def test_explicit_observation_cap_still_truncates(self):
+        task = make_task()
+        task["init_config"]["events"] = {"existing": "record " * 4200 + "OBSERVATION_TAIL_SENTINEL"}
+        with tempfile.TemporaryDirectory() as root:
+            output, server = await self.run_loop([
+                response({"name": "list_events", "arguments": {}}), response(final="Task Completed")], root,
+                lambda cfg: setattr(cfg.omniarl, "max_tool_response_tokens", 64), task=task)
+        evidence = output.extra_fields["omni_evidence"]
+        self.assertEqual(evidence["termination_reason"], "USER_STOP")
+        self.assertEqual(evidence["observation_truncations"], 1)
+        prompt = self.tokenizer.decode(server.prompts[1])
+        self.assertIn("[Tool observation truncated]", prompt)
+        self.assertNotIn("OBSERVATION_TAIL_SENTINEL", prompt)
+        self.assertTrue(any("OBSERVATION_TAIL_SENTINEL" in message.get("content", "")
+                            for message in evidence["messages"] if message["role"] == "tool"))
+
+    async def test_explicit_assistant_turn_cap_keeps_completed_action(self):
+        with tempfile.TemporaryDirectory() as root:
+            output, server = await self.run_loop([response(CREATE)], root,
+                lambda cfg: setattr(cfg.omniarl, "max_assistant_turns", 1))
+        evidence = output.extra_fields["omni_evidence"]
+        self.assertEqual(evidence["termination_reason"], "MAX_ASSISTANT_TURNS")
+        self.assertTrue(evidence["truncated"])
+        self.assertEqual(evidence["final_state"]["events"], {"e": "initial"})
+        self.assertEqual(evidence["assistant_turns"], 1)
+        self.assertEqual(len(server.prompts), 1)
+
+    async def test_invalid_optional_limits_fail_before_environment_start(self):
+        with tempfile.TemporaryDirectory() as root:
+            for name in ("max_new_tokens_per_turn", "max_tool_response_tokens", "max_assistant_turns"):
+                for value in (0, -1, 1.5, True, "4096"):
+                    with self.subTest(name=name, value=value), patch("OmniaRL.agent_loop.AsyncEnvSession") as env:
+                        with self.assertRaisesRegex(ValueError, name):
+                            await self.run_loop([response(final="Task Completed")], root,
+                                lambda cfg: setattr(cfg.omniarl, name, value))
+                        env.assert_not_called()
 
     async def test_malformed_tool_output_is_model_error(self):
         with tempfile.TemporaryDirectory() as root:
@@ -347,6 +461,14 @@ class ConfigTests(unittest.TestCase):
             self.assertTrue(config.actor_rollout_ref.rollout.free_cache_engine)
             self.assertFalse(config.trainer.val_before_train)
             self.assertLess(config.trainer.test_freq, 0)
+            self.assertEqual(config.omniarl.max_tool_calls, 200)
+            limits = ("max_new_tokens_per_turn", "max_tool_response_tokens", "max_assistant_turns")
+            for name in limits:
+                self.assertIsNone(config.omniarl[name])
+            explicit = compose(config_name="dag_s_grpo", overrides=[
+                "omniarl.max_new_tokens_per_turn=10000", "omniarl.max_tool_response_tokens=4096",
+                "omniarl.max_assistant_turns=100"])
+            self.assertEqual([explicit.omniarl[name] for name in limits], [10000, 4096, 100])
 
 
 class RewardHookTests(unittest.IsolatedAsyncioTestCase):
