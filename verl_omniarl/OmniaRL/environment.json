@@ -1,0 +1,31 @@
+{
+  "upstream_verl_commit": "d62da4950573d7a4b7ef2362337952e7ab59e78d",
+  "python": "3.12.16",
+  "tested_versions": {
+    "torch": "2.8.0+cu128",
+    "sglang": "0.5.2",
+    "transformers": "4.55.4",
+    "flash-attn": "2.7.4.post1",
+    "ray": "2.56.0",
+    "uvicorn": "0.40.0",
+    "numpy": "1.26.4",
+    "pandas": "2.2.3",
+    "pyarrow": "20.0.0",
+    "openai": "1.99.1",
+    "httpx": "0.28.1",
+    "hydra-core": "1.3.8",
+    "omegaconf": "2.3.1",
+    "tensordict": "0.10.0",
+    "torchdata": "0.11.0"
+  },
+  "runtime_file_sha256": {
+    "result_evaluator.py": "5909235e9a723cc371d74328051bca044c9bb84784dc81de72f0531e24a28ecc",
+    "omniabench_env/base_env.py": "548b74cf331f42c1f0cababaa497dd7ed1a4a12e8bc7fa3df806d7e94ffa86c0",
+    "omniabench_env/rl_non_conv_env.py": "4707755d1ae45a623ce0035ab47bf453510a90e744491020a3007b86a72473c7",
+    "omniabench_env/utils/env_util.py": "76f6344c5a855fac077c28b38a3f45fb3a224249972108c6ea13ac7e508ce4ed",
+    "agent/task_solve_agent.py": "2df0e6eb8126cb43f4b8541c7c52a78519a4652524d457fee3cab165bb3ee85f",
+    "agent/system_prompt_util.py": "9b9c4a793593c506f0892d3a48f232aa6506fa4ce9ddcc18581c1c54bea7e572",
+    "agent/agent_llm_inference.py": "ba37a02def031a0e616a872a2a37f8554a342a47d5a12ddca1e31181ff7027ed"
+  },
+  "scope": "Text/tool DAG-S; CPU environment and integration checks. No GPU training or live judge acceptance yet."
+}

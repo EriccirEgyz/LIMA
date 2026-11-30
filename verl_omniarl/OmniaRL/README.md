@@ -1,0 +1,133 @@
+# OmniaRL: DAG-S + rubric reward
+
+本模块基于官方 verl 提交 `d62da4950573d7a4b7ef2362337952e7ab59e78d`（0.6.1），
+使用 SGLang、FSDP2 和 GRPO 训练完整的 OmniaBench DAG-S 工具任务。
+
+本机的新仓库是 `LIMA/verl_omniarl/`。原有 `LIMA/verl/`、EnvFactory 复现代码及
+`setup_rl_env_h200_236.sh` 保留原样。共享 `gyz_rl` 的依赖，但新入口通过 `PYTHONPATH`
+显式选择本仓库，不重新绑定旧环境的 editable 安装。入口会检查实际加载的 `verl.__file__`。
+
+源码随 `EriccirEgyz/LIMA` 仓库一起维护和发布，`verl_omniarl/` 按普通源码目录纳入，
+不是 Git submodule。提交和推送请从 `LIMA` 根目录执行。当前开发目录保留的嵌套 `.git`
+仅用于本地上游版本对照，不纳入 LIMA 提交，也不影响从 GitHub 克隆后的运行。
+上游许可证与 `Notice.txt` 保留在 `verl_omniarl/` 根目录。
+
+## 代码和数据
+
+| 文件 | 职责 |
+| --- | --- |
+| `tasks.py`, `dataset.py` | 每个完整任务对应一条输入；按该题工具表计算 prompt 长度 |
+| `env.py`, `env_worker.py` | 复用原生环境；每条 rollout 使用独立进程、随机种子和临时文件目录 |
+| `agent_loop.py` | 经 verl 的当前 SGLang 权重生成；顺序执行工具；保留采样 token 和 loss mask |
+| `reward.py` | 复用原生 rubric 提示与校验，限并发、限重试，输出终局分数 |
+| `configs/` | 原生 verl 配置扩展；默认只做两次更新的验收任务 |
+| `prepare_data.py`, `preflight.py` | 数据版本记录及不调用模型 API 的检查 |
+| `check_ray.py`, `tests/` | 工作进程源码选择和离线回归检查 |
+| `summarize.py` | 汇总轨迹评分、终止原因及完整 GRPO 组的 reward 差异 |
+
+当前运行时依赖同级 `LIMA/OmniaBench/evaluation/runtime`。
+独立部署时用 `OMNIABENCH_EVALUATION_ROOT=/path/to/OmniaBench/evaluation` 指定位置。
+已核验的依赖版本和原生运行时文件哈希见 `environment.json`；运行时本身不复制到本模块。
+
+任务来自 `scuuy666/OmniaBench` 数据集提交
+`394fa1b5dab8c825ccc8d3f35e493437664425e5` 的 `routes/route4.json`。
+原始字节 SHA-256 为 `287fd4b3bedeefbff6c06853323d70684549789f509bfe64ec70ed6ba64ffeee`。
+任务文件保存在 `LIMA/OmniaBench/evaluation/data/routes/route4.json`；
+RL 输入及来源清单保存在 `LIMA/data/rl/dag_s/{train.json,manifest.json}`。
+200 题全部保留，未根据教师成功率筛选，也没有使用教师答案作为 rollout 历史。
+
+## Reward 与交互约定
+
+- 每个 rubric 项按原分值二元判定，终局 reward 为 `earned_score / total_score`。
+  算术由程序重新计算，沿用原生评分器的小数精度；全项通过率单独统计。
+- 裁判获得任务、初始/最终状态和实际交互证据；policy 的输入不包含 rubrics、源码及隐藏状态。
+- 使用原生系统提示、工具 schema 修补、工具参数处理及纯文本终止语义；
+  工具名限制在该题公布的工具表内。模型一次输出多个调用时，按输出顺序执行。
+- 工具业务错误返回给 policy；无效模型格式、步数和 token 预算耗尽保留实际部分进度并评分。
+  不额外加入格式/长度惩罚，KL 使用 actor loss。
+- 环境进程异常、超时、裁判调用或结果校验失败会明确报错并停止当前训练批次，
+  不生成伪造的零分，也不偷偷丢弃同题组中的部分采样。
+- 使用原生 judge 请求参数构造方法和 `temperature=0`，显式指定裁判模型与服务。
+  裁判服务的真实行为及评分一致性仍需在付费验收阶段校准。
+- 一条任务的多条采样具有相同初始业务状态；每条采样的内存、进程、文件副本独立。
+  正常结束和异常退出均清理本次会话资源。
+
+## 先做离线检查
+
+下列命令从 `LIMA/verl_omniarl` 执行。默认复用
+`/data/home/chengyushen/envs/gyz_rl`；其他机器可设置 `RL_ENV_PREFIX`。
+
+```bash
+bash OmniaRL/verify.sh
+```
+
+测试使用真实 Qwen3 tokenizer、原生测试环境，以及 verl 的 reward tensor / GRPO 接口，
+模型生成和裁判响应使用可控替身。它们不加载模型权重、不调用付费 API，不执行优化器更新。
+可用 `OMNIARL_TEST_MODEL=/path/to/checkpoint` 指定 tokenizer。
+
+全任务环境和长度检查：
+
+```bash
+/data/home/chengyushen/envs/gyz_rl/bin/python -B -m OmniaRL.preflight \
+  --tasks ../data/rl/dag_s/train.json \
+  --model /path/to/selected/checkpoint \
+  --reset-limit -1 \
+  --runtime-root /data/home/chengyushen/.cache/rl-h200-236/omniarl/preflight \
+  --report ../logs/dag_s_rl/preflight.json
+```
+
+本机已使用 `dag_s64_spbench63_sft_32k/checkpoint-26` 的 tokenizer 完成上述 CPU 检查，
+这不等于已选择它进行正式 RL 训练。200 题的原生环境初始化及终止均通过，prompt
+长度范围为 3,551–9,551 tokens。验收文件位于 `LIMA/logs/dag_s_rl/`。
+
+`check_ray.py` 可另行启动并关闭本次独立的 0 GPU Ray 集群，确认实际工作进程也加载新源码。
+该检查需要宿主机允许本地进程通信；不要用沙箱内的服务启动失败判断代码不可用。
+
+## 两次真实更新的验收入口
+
+以下参数需由实验负责人明确选择。当前没有执行真实模型 rollout、付费评分或参数更新。
+
+```bash
+export MODEL_PATH=/path/to/selected/sft-checkpoint
+export CUDA_VISIBLE_DEVICES=0
+export NGPUS_PER_NODE=1
+export OMNIARL_JUDGE_MODEL=your-fixed-judge-model
+export OMNIARL_JUDGE_BASE_URL=https://your-provider.example/v1
+# 在当前 shell 设置 OMNIARL_JUDGE_API_KEY；不要写入配置文件或提交到 Git。
+bash OmniaRL/run_dag_s.sh
+```
+
+默认是 4 个任务 × 每题 8 条采样、2 次训练更新、学习率 `1e-6`、KL 系数 `0.001`。
+这是小规模验收配置，尚未针对本机 GPU 和长轨迹做显存/吞吐调优。
+上下文预算为 16,384 prompt + 24,576 response = 40,960，response 包含工具观察；
+单次生成最多 4,096 tokens，每题最多 200 次工具调用。
+
+通过命令行覆盖配置，例如 `data.train_batch_size=8 actor_rollout_ref.actor.ppo_mini_batch_size=8`。
+增加 `trainer.total_training_steps` 时需保证 `trainer.total_epochs` 足够提供相应批次。
+真实验收应检查：有效组内 reward 差异、actor 参数变化、SGLang 使用更新后的权重、
+checkpoint 保存/恢复及截断比例。
+
+`free_cache_engine=true` 保持开启，保证此版本的异步 rollout 权重同步。
+Ray 使用独立 local 集群和短缓存根目录，脚本不调用全局 `ray stop`。
+
+默认日志为 `LIMA/logs/dag_s_rl/<run>/`，checkpoint 为
+`LIMA/results/dag_s_rl/<run>/checkpoints/`。每条评分轨迹保存到日志目录的 `trajectories/`：
+
+```bash
+python -B -m OmniaRL.summarize /path/to/run/trajectories --group-size 8
+```
+
+该版本的 verl 要求构造 validation Dataset，配置暂用训练文件满足初始化，
+并明确关闭验证。若开启验证，需要另行提供经 SFT 历史和任务/环境来源审查的独立数据。
+使用 route4 训练后的 route4 分数只能作为训练内诊断，不作为未见任务泛化成绩。
+
+## 上游差异
+
+EnvFactory 的工具、管理器和 trace/state reward 未加入这个新仓库。
+适配代码位于 `OmniaRL/`。上游代码目前只有一处通用改动：
+`verl/workers/rollout/sglang_rollout/async_sglang_server.py` 的生成接口尊重调用方的
+`max_new_tokens`，同时受模型上下文和全局 response 上限约束，并避免修改传入的参数字典。
+原版会覆盖该参数，无法可靠执行单轮和剩余轨迹预算。该接口已有无 GPU 的回归测试。
+
+无需在共享环境中执行 `pip install -e .`。入口的源码路径检查及 Ray 检查用于防止两个
+同名 verl 版本混用；已安装的依赖版本保持不变。

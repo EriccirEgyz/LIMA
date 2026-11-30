@@ -1,0 +1,223 @@
+"""Qwen3 tool rollout preserving sampled token IDs and observation loss masks."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from copy import deepcopy
+from uuid import uuid4
+from weakref import WeakKeyDictionary
+
+from verl.experimental.agent_loop.agent_loop import AgentLoopBase, AgentLoopOutput
+
+from OmniaRL.env import AsyncEnvSession
+from OmniaRL.tasks import public_prompt, task_fingerprint
+
+_LIMITS = WeakKeyDictionary()
+
+
+class ModelOutputError(ValueError):
+    pass
+
+
+def parse_reply(text: str, think_open: bool = False) -> tuple[str, list[dict]]:
+    if think_open or "<think>" in text:
+        if "</think>" not in text:
+            raise ModelOutputError("Unclosed thinking block")
+        text = text.split("</think>", 1)[1]
+    calls, content_parts = [], []
+    remaining = text
+    while "<tool_call>" in remaining:
+        before, remaining = remaining.split("<tool_call>", 1)
+        if "</tool_call>" in before:
+            raise ModelOutputError("Unexpected closing tool tag")
+        content_parts.append(before)
+        try:
+            value, end = json.JSONDecoder().raw_decode(remaining.lstrip())
+            remainder = remaining.lstrip()[end:].lstrip()
+            if not remainder.startswith("</tool_call>"):
+                raise ValueError("Unclosed tool tag")
+            remaining = remainder[len("</tool_call>"):]
+            name, arguments = value["name"], value.get("arguments", {})
+            if isinstance(arguments, str):
+                arguments = json.loads(arguments)
+            if not isinstance(name, str) or not name or not isinstance(arguments, dict):
+                raise ValueError("Invalid function name/arguments")
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ModelOutputError("Tool call is not a valid function JSON object") from exc
+        calls.append({"name": name, "arguments": arguments})
+    if "</tool_call>" in remaining:
+        raise ModelOutputError("Unexpected closing tool tag")
+    content = "".join(content_parts + [remaining]).strip()
+    if not content and not calls:
+        raise ModelOutputError("Empty assistant reply")
+    return content, calls
+
+
+def observation_tokens(tokenizer, messages: list[dict], template_kwargs: dict, last_tokens: list[int]) -> list[int]:
+    # Render only newly injected observations, never re-encode the sampled assistant tokens.
+    anchor = [{"role": "system", "content": ""}]
+    prefix = tokenizer.apply_chat_template(anchor, tokenize=False, add_generation_prompt=False, **template_kwargs)
+    rendered = tokenizer.apply_chat_template(anchor + messages, tokenize=False, add_generation_prompt=True,
+                                             **template_kwargs)
+    if not rendered.startswith(prefix):
+        raise ValueError("Tokenizer template does not support prefix-stable tool observations")
+    separator = "" if tokenizer.decode(last_tokens[-4:]).endswith("\n") else "\n"
+    return tokenizer.encode(separator + rendered[len(prefix):], add_special_tokens=False)
+
+
+class DagSAgentLoop(AgentLoopBase):
+    async def run(self, sampling_params: dict, **kwargs) -> AgentLoopOutput:
+        cfg = self.config.omniarl
+        loop = asyncio.get_running_loop()
+        limits = _LIMITS.setdefault(loop, {})
+        capacity = int(cfg.envs_per_worker)
+        if capacity < 1:
+            raise ValueError("envs_per_worker must be positive")
+        semaphore = limits.setdefault(capacity, asyncio.Semaphore(capacity))
+        async with semaphore:
+            return await self._run_episode(sampling_params, kwargs)
+
+    async def _run_episode(self, sampling_params: dict, kwargs: dict) -> AgentLoopOutput:
+        cfg = self.config.omniarl
+        rollout = self.config.actor_rollout_ref.rollout
+        template_kwargs = dict(self.config.data.get("apply_chat_template_kwargs", {}))
+        task = deepcopy(kwargs["omni_task"])
+        messages, tools = public_prompt(task)
+        initial_ids = self.tokenizer.apply_chat_template(messages, tools=tools, add_generation_prompt=True,
+                                                          tokenize=True, **template_kwargs)
+        if "raw_prompt_ids" in kwargs and list(kwargs["raw_prompt_ids"]) != initial_ids:
+            raise ValueError("Dataset and rollout prompt tokenization disagree")
+        if len(initial_ids) > int(rollout.prompt_length):
+            raise ValueError("DAG-S prompt exceeds configured prompt_length")
+        anchor = [{"role": "system", "content": ""}]
+        prefix = self.tokenizer.apply_chat_template(anchor, tokenize=False, add_generation_prompt=False,
+                                                     **template_kwargs)
+        generation = self.tokenizer.apply_chat_template(anchor, tokenize=False, add_generation_prompt=True,
+                                                         **template_kwargs)
+        if not generation.startswith(prefix):
+            raise ValueError("Tokenizer generation prefix is not stable")
+        assistant_prefix = generation[len(prefix):]
+        think_open = assistant_prefix.rfind("<think>") > assistant_prefix.rfind("</think>")
+        response_ids, response_mask, logprobs = [], [], []
+        want_logprobs = bool(sampling_params.get("logprobs", False))
+        context_ids = list(initial_ids)
+        max_response = int(rollout.response_length)
+        max_context = int(rollout.prompt_length) + max_response
+        rollout_id = uuid4().hex
+        tool_count = tool_errors = assistant_turns = observation_truncations = 0
+        reason, truncated = "MAX_ASSISTANT_TURNS", True
+        metrics = {"generate_sequences": 0.0, "tool_calls": 0.0}
+        max_turns, max_calls = int(cfg.max_assistant_turns), int(cfg.max_tool_calls)
+        if min(max_turns, max_calls, int(cfg.max_new_tokens_per_turn), int(cfg.max_tool_response_tokens)) < 1:
+            raise ValueError("DAG-S trajectory budgets must be positive")
+        async with AsyncEnvSession(task, str(cfg.runtime_root), int(cfg.env_seed), float(cfg.tool_timeout_seconds)) as env:
+            for _ in range(max_turns):
+                remaining = min(max_response - len(response_ids), max_context - len(context_ids) - 1)
+                if remaining <= 0:
+                    reason = "MAX_RESPONSE_TOKENS"
+                    break
+                budget = min(remaining, int(cfg.max_new_tokens_per_turn))
+                params = {**sampling_params, "max_new_tokens": budget}
+                start = time.monotonic()
+                output = await self.server_manager.generate(request_id=rollout_id, prompt_ids=list(context_ids),
+                                                            sampling_params=params)
+                metrics["generate_sequences"] += time.monotonic() - start
+                generated = list(output.token_ids)
+                if not generated:
+                    reason, truncated = "MODEL_OUTPUT_ERROR", False
+                    break
+                if len(generated) > budget:
+                    raise RuntimeError("Rollout server ignored max_new_tokens; apply the documented upstream patch")
+                if want_logprobs and (output.log_probs is None or len(output.log_probs) != len(generated)):
+                    raise RuntimeError("Missing or misaligned sampled token log probabilities")
+                response_ids.extend(generated)
+                response_mask.extend([1] * len(generated))
+                context_ids.extend(generated)
+                if want_logprobs:
+                    logprobs.extend(output.log_probs)
+                assistant_turns += 1
+                text = self.tokenizer.decode(generated, skip_special_tokens=True)
+                if len(generated) == budget and generated[-1] != self.tokenizer.eos_token_id:
+                    messages.append({"role": "assistant", "content": text})
+                    reason = "MAX_RESPONSE_TOKENS" if budget == remaining else "MAX_TURN_TOKENS"
+                    break
+                try:
+                    content, calls = parse_reply(text, think_open=think_open)
+                except ModelOutputError:
+                    messages.append({"role": "assistant", "content": text})
+                    reason, truncated = "MODEL_OUTPUT_ERROR", False
+                    break
+                assistant = {"role": "assistant", "content": content}
+                if calls:
+                    assistant["tool_calls"] = [
+                        {"id": f"{rollout_id}-{tool_count + index}", "type": "function", "function": call}
+                        for index, call in enumerate(calls)
+                    ]
+                messages.append(assistant)
+                if not calls:
+                    await env.request("finish", content=content)
+                    reason, truncated = "USER_STOP", False
+                    break
+                observations = []
+                stop = False
+                for index, call in enumerate(calls):
+                    if tool_count >= max_calls:
+                        reason, stop = "MAX_TOOL_CALLS", True
+                        break
+                    start = time.monotonic()
+                    result = await env.request("step", **call)
+                    metrics["tool_calls"] += time.monotonic() - start
+                    tool_count += 1
+                    tool_errors += int(bool(result["info"].get("error_type")))
+                    observation = str(result["observation"].get("content", ""))
+                    message = {"role": "tool", "tool_call_id": assistant["tool_calls"][index]["id"],
+                               "name": call["name"], "content": observation}
+                    messages.append(message)
+                    observed_tokens = self.tokenizer.encode(observation, add_special_tokens=False)
+                    if len(observed_tokens) > int(cfg.max_tool_response_tokens):
+                        observation_truncations += 1
+                        observation = self.tokenizer.decode(observed_tokens[:int(cfg.max_tool_response_tokens)])
+                        observation += "\n[Tool observation truncated]"
+                    observations.append({**message, "content": observation})
+                    if result["terminated"] or result["truncated"]:
+                        reason = result["info"].get("termination_reason") or "ENV_TERMINATED"
+                        truncated, stop = bool(result["truncated"]), True
+                        break
+                if stop or tool_count >= max_calls:
+                    if not stop:
+                        reason = "MAX_TOOL_CALLS"
+                    break
+                if assistant_turns >= max_turns:
+                    reason = "MAX_ASSISTANT_TURNS"
+                    break
+                added = observation_tokens(self.tokenizer, observations, template_kwargs, generated)
+                # Actions are already in the training trace; no new action is generated after this cutoff.
+                if len(response_ids) + len(added) >= max_response:
+                    reason = "MAX_RESPONSE_TOKENS"
+                    break
+                response_ids.extend(added)
+                response_mask.extend([0] * len(added))
+                context_ids.extend(added)
+                if want_logprobs:
+                    logprobs.extend([0.0] * len(added))
+            snapshot = await env.request("snapshot")
+        if not response_ids:
+            # No model decision exists to train on. This is a generation failure, not a zero-reward sample.
+            raise RuntimeError("Rollout produced no sampled tokens")
+        evidence = {
+            **snapshot, "messages": messages, "task_text": task["task"], "rubrics": task["rubrics"],
+            "lang": task.get("lang", "en"), "global_id": str(task["global_id"]),
+            "task_sha256": task_fingerprint(task), "rollout_id": rollout_id,
+            "group_uid": str(kwargs.get("uid", "")),
+            "termination_reason": reason, "truncated": truncated, "tool_calls": tool_count,
+            "tool_errors": tool_errors, "assistant_turns": assistant_turns,
+            "observation_truncations": observation_truncations, "env_seed": int(cfg.env_seed),
+            "prompt_tokens": len(initial_ids), "response_tokens": len(response_ids),
+            "model_tokens": sum(response_mask),
+        }
+        return AgentLoopOutput(prompt_ids=initial_ids, response_ids=response_ids, response_mask=response_mask,
+                               response_logprobs=logprobs if want_logprobs else None,
+                               num_turns=len(messages) - 1, metrics=metrics,
+                               extra_fields={"omni_evidence": evidence})

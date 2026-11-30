@@ -1,0 +1,431 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import tempfile
+import unittest
+from copy import deepcopy
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import numpy as np
+import torch
+from omegaconf import OmegaConf
+
+from OmniaRL.agent_loop import DagSAgentLoop, ModelOutputError, parse_reply
+from OmniaRL.dataset import DagSDataset
+from OmniaRL.env import AsyncEnvSession, EnvironmentError
+from OmniaRL.reward import JudgeError, judge_evidence
+from OmniaRL.tasks import normalize_task, public_prompt
+
+
+ENV_CODE = '''
+class TestEnvironment:
+    def __init__(self):
+        self.events = {}
+        self.order = []
+    def create_event(self, event_id, title):
+        self.events[event_id] = title
+        self.order.append("create")
+        return {"id": event_id}
+    def update_event(self, event_id, title):
+        if event_id not in self.events:
+            raise ValueError("Missing event")
+        self.events[event_id] = title
+        self.order.append("update")
+        return {"updated": event_id}
+    def list_events(self):
+        return self.events
+    def slow_tool(self):
+        import time
+        time.sleep(30)
+    def fs_read(self):
+        from pathlib import Path
+        return Path(self._adapter_runtime["fs"]["tmp_root"], "seed.txt").read_text()
+    def fs_write(self, content):
+        from pathlib import Path
+        Path(self._adapter_runtime["fs"]["tmp_root"], "seed.txt").write_text(content)
+        return "written"
+'''
+
+
+def make_task():
+    tools = []
+    for name in ("create_event", "update_event", "list_events", "slow_tool"):
+        required = ["event_id", "title"] if name in ("create_event", "update_event") else []
+        tools.append({"type": "function", "function": {"name": name, "description": name,
+                      "parameters": {"type": "object", "properties": {k: {"type": "string"} for k in required},
+                                     "required": required}}})
+    return {"global_id": 3000000, "task_id": "task0", "env_id": "test-env", "task": "Create then update event e.",
+            "init_config": {"events": {}, "order": [], "private_marker": "PRIVATE_STATE_SENTINEL"},
+            "env_class_name": "TestEnvironment", "env_class_code": ENV_CODE,
+            "environment_introduction": "A calendar.", "constraints_rules": [], "candidate_tools": tools,
+            "lang": "en", "rubrics": [
+                {"id": "goal", "section": "task_specific", "points": 2, "text": "PRIVATE_RUBRIC_SENTINEL"},
+                {"id": "other", "section": "general", "points": 1, "text": "Keep other events intact."}]}
+
+
+def configuration(runtime_root):
+    return OmegaConf.create({
+        "data": {"max_prompt_length": 4096, "filter_overlong_prompts": False,
+                 "apply_chat_template_kwargs": {"enable_thinking": True}},
+        "actor_rollout_ref": {"rollout": {"prompt_length": 4096, "response_length": 1024}},
+        "reward_model": {"enable": False, "enable_resource_pool": False},
+        "omniarl": {"envs_per_worker": 2, "runtime_root": runtime_root, "env_seed": 42,
+                    "tool_timeout_seconds": 15, "max_assistant_turns": 10, "max_tool_calls": 10,
+                    "max_new_tokens_per_turn": 256, "max_tool_response_tokens": 128},
+    })
+
+
+def response(*calls, final=None):
+    body = final if final is not None else "\n".join("<tool_call>" + json.dumps(call) + "</tool_call>" for call in calls)
+    return "<think>Plan.</think>\n\n" + body + "<|im_end|>"
+
+
+CREATE = {"name": "create_event", "arguments": {"event_id": "e", "title": "initial"}}
+UPDATE = {"name": "update_event", "arguments": {"event_id": "e", "title": "updated"}}
+
+
+class FakeServer:
+    def __init__(self, tokenizer, replies):
+        self.tokenizer, self.replies = tokenizer, list(replies)
+        self.generated, self.prompts = [], []
+
+    async def generate(self, request_id, prompt_ids, sampling_params):
+        self.prompts.append(list(prompt_ids))
+        ids = self.tokenizer.encode(self.replies.pop(0), add_special_tokens=False)
+        ids = ids[:sampling_params["max_new_tokens"]]
+        self.generated.append(ids)
+        return SimpleNamespace(token_ids=ids, log_probs=[-0.25] * len(ids))
+
+
+class EnvironmentTests(unittest.IsolatedAsyncioTestCase):
+    async def test_independent_rollouts_and_ordered_writes(self):
+        with tempfile.TemporaryDirectory() as root:
+            async with AsyncEnvSession(make_task(), root, timeout=15) as first, \
+                       AsyncEnvSession(make_task(), root, timeout=15) as second:
+                await first.request("step", **CREATE)
+                await first.request("step", **UPDATE)
+                state = await first.request("snapshot")
+                other = await second.request("snapshot")
+                self.assertEqual(state["final_state"]["events"], {"e": "updated"})
+                self.assertEqual(state["final_state"]["order"], ["create", "update"])
+                self.assertEqual(other["final_state"]["events"], {})
+                self.assertEqual(state["init_state"]["events"], {})
+            self.assertEqual(list(Path(root).iterdir()), [])
+
+    async def test_tool_error_is_a_model_observation(self):
+        with tempfile.TemporaryDirectory() as root:
+            async with AsyncEnvSession(make_task(), root, timeout=15) as env:
+                result = await env.request("step", **UPDATE)
+                self.assertTrue(result["info"]["tool_exception"])
+                self.assertFalse(result["terminated"])
+                unknown = await env.request("step", name="nonexistent", arguments={})
+                self.assertEqual(unknown["info"]["error_type"], "invalid_action")
+                await env.request("step", **CREATE)
+                self.assertEqual((await env.request("snapshot"))["final_state"]["events"], {"e": "initial"})
+
+    async def test_tool_timeout_fails_and_cleans_workspace(self):
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaises(EnvironmentError):
+                async with AsyncEnvSession(make_task(), root, timeout=15) as env:
+                    env.timeout = 0.05
+                    await env.request("step", name="slow_tool", arguments={})
+            self.assertEqual(list(Path(root).iterdir()), [])
+
+    async def test_filesystem_fixture_is_copied_per_rollout(self):
+        with tempfile.TemporaryDirectory() as root:
+            source = Path(root) / "fixture"
+            source.mkdir()
+            (source / "seed.txt").write_text("original")
+            task = make_task()
+            task["fs_runtime_bootstrap"] = {"fixture_root_dir": str(source)}
+            for name in ("fs_read", "fs_write"):
+                task["candidate_tools"].append({"type": "function", "function": {"name": name,
+                    "parameters": {"type": "object", "properties": {"content": {"type": "string"}}}}})
+            async with AsyncEnvSession(task, str(Path(root) / "episodes"), timeout=15) as first, \
+                       AsyncEnvSession(task, str(Path(root) / "episodes"), timeout=15) as second:
+                await first.request("step", name="fs_write", arguments={"content": "changed"})
+                a = await first.request("step", name="fs_read", arguments={})
+                b = await second.request("step", name="fs_read", arguments={})
+                self.assertEqual(a["observation"]["content"], "changed")
+                self.assertEqual(b["observation"]["content"], "original")
+                self.assertEqual((source / "seed.txt").read_text(), "original")
+
+
+class RewardTests(unittest.IsolatedAsyncioTestCase):
+    def evidence(self):
+        task = normalize_task(make_task())
+        return {"task_text": task["task"], "init_state": {}, "final_state": {}, "messages": [],
+                "trajectory": [], "rubrics": task["rubrics"], "lang": "en", "global_id": "0", "rollout_id": "test"}
+
+    async def test_weighted_partial_credit_recomputed_from_items(self):
+        evidence = self.evidence()
+        async def request(messages):
+            self.assertIn("PRIVATE_RUBRIC_SENTINEL", messages[0]["content"])
+            items = [{**r, "passed": r["tag"] == "goal", "earned_score": r["points"] if r["tag"] == "goal" else 0}
+                     for r in evidence["rubrics"]]
+            return {"content": json.dumps({"items": items, "earned_score": 999, "total_score": 999, "avg_result": 1}),
+                    "total_tokens": 10}
+        grade = await judge_evidence(evidence, request, attempts=1)
+        self.assertEqual(grade["avg_result"], 0.6667)
+        self.assertEqual(grade["earned_score"], 2)
+        self.assertTrue(grade["judge_meta"]["parse_success"])
+
+    async def test_invalid_judgement_is_not_zero_reward(self):
+        async def request(messages):
+            return {"content": "not valid JSON"}
+        with self.assertRaises(JudgeError):
+            await judge_evidence(self.evidence(), request, attempts=1)
+
+    async def test_mismatched_rubric_items_rejected(self):
+        async def request(messages):
+            return {"content": json.dumps({"items": [], "earned_score": 0, "total_score": 3, "avg_result": 0})}
+        with self.assertRaises(JudgeError):
+            await judge_evidence(self.evidence(), request, attempts=1)
+
+    async def test_judge_timeout_is_not_zero_reward(self):
+        async def request(messages):
+            await asyncio.sleep(20)
+        with self.assertRaises(JudgeError):
+            await judge_evidence(self.evidence(), request, attempts=1, timeout=0.01)
+
+
+class RolloutTests(unittest.IsolatedAsyncioTestCase):
+    @classmethod
+    def setUpClass(cls):
+        from transformers import AutoTokenizer
+        default = Path(__file__).resolve().parents[3] / "models" / "Qwen3-8B"
+        model = Path(os.environ.get("OMNIARL_TEST_MODEL", str(default)))
+        if not model.is_dir():
+            raise unittest.SkipTest("Set OMNIARL_TEST_MODEL to a local Qwen3 tokenizer")
+        cls.tokenizer = AutoTokenizer.from_pretrained(model, local_files_only=True)
+
+    async def run_loop(self, replies, root, modify=None):
+        config = configuration(root)
+        if modify:
+            modify(config)
+        server = FakeServer(self.tokenizer, replies)
+        loop = DagSAgentLoop(SimpleNamespace(config=config), server, self.tokenizer, None)
+        output = await loop.run({"logprobs": True}, omni_task=normalize_task(make_task()), uid="group")
+        return output, server
+
+    async def test_ordered_calls_and_exact_sampled_token_mask(self):
+        with tempfile.TemporaryDirectory() as root:
+            output, server = await self.run_loop([response(CREATE), response(UPDATE), response(final="Task Completed")], root)
+        evidence = output.extra_fields["omni_evidence"]
+        self.assertEqual(evidence["final_state"]["events"], {"e": "updated"})
+        self.assertEqual(evidence["termination_reason"], "USER_STOP")
+        self.assertFalse(evidence["truncated"])
+        kept = [token for token, mask in zip(output.response_ids, output.response_mask, strict=True) if mask]
+        self.assertEqual(kept, sum(server.generated, []))
+        self.assertIn(0, output.response_mask)
+        self.assertEqual(len(output.response_logprobs), len(output.response_ids))
+        self.assertEqual(server.prompts[0], output.prompt_ids)
+        for token, mask in zip(output.response_logprobs, output.response_mask, strict=True):
+            self.assertEqual(token, -0.25 if mask else 0.0)
+
+    async def test_multiple_calls_execute_in_model_order(self):
+        with tempfile.TemporaryDirectory() as root:
+            output, _ = await self.run_loop([response(CREATE, UPDATE), response(final="Task Completed")], root)
+        self.assertEqual(output.extra_fields["omni_evidence"]["final_state"]["order"], ["create", "update"])
+
+    async def test_call_budget_keeps_partial_progress(self):
+        with tempfile.TemporaryDirectory() as root:
+            output, _ = await self.run_loop([response(CREATE, UPDATE)], root,
+                                           lambda cfg: setattr(cfg.omniarl, "max_tool_calls", 1))
+        evidence = output.extra_fields["omni_evidence"]
+        self.assertEqual(evidence["final_state"]["events"], {"e": "initial"})
+        self.assertEqual(evidence["tool_calls"], 1)
+        self.assertEqual(evidence["termination_reason"], "MAX_TOOL_CALLS")
+        self.assertTrue(evidence["truncated"])
+
+    async def test_token_budget_never_executes_incomplete_tool_call(self):
+        with tempfile.TemporaryDirectory() as root:
+            output, _ = await self.run_loop([response(CREATE)], root,
+                                           lambda cfg: setattr(cfg.omniarl, "max_new_tokens_per_turn", 12))
+        evidence = output.extra_fields["omni_evidence"]
+        self.assertEqual(evidence["final_state"]["events"], {})
+        self.assertEqual(evidence["tool_calls"], 0)
+        self.assertEqual(len(output.response_ids), 12)
+        self.assertEqual(evidence["termination_reason"], "MAX_TURN_TOKENS")
+
+    async def test_malformed_tool_output_is_model_error(self):
+        with tempfile.TemporaryDirectory() as root:
+            output, _ = await self.run_loop(["<think>x</think><tool_call>{bad}</tool_call><|im_end|>"], root)
+        self.assertEqual(output.extra_fields["omni_evidence"]["termination_reason"], "MODEL_OUTPUT_ERROR")
+        self.assertEqual(output.extra_fields["omni_evidence"]["tool_calls"], 0)
+
+    async def test_dataset_keeps_hidden_state_and_rubrics_out_of_prompt(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "tasks.json"
+            path.write_text(json.dumps([make_task()]))
+            dataset = DagSDataset([path], self.tokenizer, configuration(root).data)
+            row = dataset[0]
+            text = self.tokenizer.decode(row["input_ids"].tolist())
+            self.assertNotIn("PRIVATE_STATE_SENTINEL", text)
+            self.assertNotIn("PRIVATE_RUBRIC_SENTINEL", text)
+            self.assertNotIn("class TestEnvironment", text)
+            self.assertIn("create_event", text)
+            output, _ = await self.run_loop([response(final="Task Completed")], root)
+            self.assertEqual(row["raw_prompt_ids"], output.prompt_ids)
+
+    async def test_real_verl_reward_tensor_and_grpo_boundary(self):
+        from verl.experimental.agent_loop.agent_loop import AgentLoopWorkerBase, register
+        from verl.trainer.ppo.core_algos import compute_grpo_outcome_advantage
+        from verl.workers.reward_manager.naive import NaiveRewardManager
+
+        class RemoteReward:
+            async def remote(self, data):
+                evidence = data.non_tensor_batch["tool_extra_fields"][0]["omni_evidence"]
+                score = float(evidence["final_state"]["events"].get("e") == "updated")
+                return {"reward_score": score, "reward_extra_info": {"score": score}}
+
+        register("dag_s_agent")(DagSAgentLoop)
+        outputs = []
+        with tempfile.TemporaryDirectory() as root:
+            worker = AgentLoopWorkerBase.__new__(AgentLoopWorkerBase)
+            worker.config = configuration(root)
+            worker.tokenizer, worker.processor = self.tokenizer, None
+            worker.reward_router_address = None
+            worker.reward_manager_worker = SimpleNamespace(compute_score=RemoteReward())
+            for replies in ([response(CREATE, UPDATE), response(final="Task Completed")],
+                            [response(final="Task Completed")]):
+                worker.server_manager = FakeServer(self.tokenizer, replies)
+                outputs.append(await worker._run_agent_loop(
+                    {"logprobs": True}, {"step": 0, "sample_index": 0, "rollout_n": 2, "validate": False},
+                    agent_name="dag_s_agent", omni_task=normalize_task(make_task()), uid="same-task",
+                    data_source="omniabench_dag_s", reward_model={"ground_truth": "rubric"}, extra_info={},
+                ))
+            batch = worker._postprocess(outputs)
+        scores = NaiveRewardManager(self.tokenizer, 0)(batch)
+        self.assertEqual(scores.sum(-1).tolist(), [1.0, 0.0])
+        advantages, _ = compute_grpo_outcome_advantage(scores, batch.batch["response_mask"], np.array(["g", "g"]))
+        mask = batch.batch["response_mask"].bool()
+        self.assertTrue(torch.all(advantages[0][mask[0]] > 0))
+        self.assertTrue(torch.all(advantages[1][mask[1]] < 0))
+        self.assertTrue(torch.all(advantages[~mask] == 0))
+
+
+class ParserTests(unittest.TestCase):
+    def test_unclosed_think_is_not_completion(self):
+        with self.assertRaises(ModelOutputError):
+            parse_reply("still reasoning", think_open=True)
+
+    def test_unclosed_tool_is_not_completion(self):
+        with self.assertRaises(ModelOutputError):
+            parse_reply('<tool_call>{"name":"x"}')
+
+    def test_function_arguments_can_be_encoded_json(self):
+        _, calls = parse_reply('<tool_call>{"name":"x","arguments":"{\\"a\\":1}"}</tool_call>')
+        self.assertEqual(calls, [{"name": "x", "arguments": {"a": 1}}])
+
+    def test_tool_tags_inside_json_strings_are_literal_content(self):
+        call = {"name": "save", "arguments": {"text": "Example: <tool_call>value</tool_call>"}}
+        _, calls = parse_reply("<tool_call>" + json.dumps(call) + "</tool_call>")
+        self.assertEqual(calls, [call])
+
+
+class ConfigTests(unittest.TestCase):
+    def test_composed_config_is_accepted_by_upstream_verl(self):
+        from hydra import compose, initialize_config_dir
+        from verl.utils.config import omega_conf_to_dataclass, validate_config
+
+        repo = Path(__file__).resolve().parents[2]
+        values = {"OMNIARL_REPO_ROOT": str(repo), "OMNIARL_TRAIN_FILE": "/unused/tasks.json",
+                  "OMNIARL_LOG_ROOT": "/unused/logs", "OMNIARL_OUTPUT_ROOT": "/unused/output",
+                  "OMNIARL_CACHE_ROOT": "/unused/cache", "OMNIARL_RAY_ROOT": "/unused/ray",
+                  "OMNIABENCH_EVALUATION_ROOT": "/unused/evaluation", "PYTHONPATH": str(repo),
+                  "NGPUS_PER_NODE": "1"}
+        with patch.dict(os.environ, values), initialize_config_dir(version_base=None, config_dir=str(repo / "OmniaRL/configs")):
+            config = compose(config_name="dag_s_grpo")
+            self.assertIsInstance(config.trainer.n_gpus_per_node, int)
+            validate_config(config, use_reference_policy=True, use_critic=False)
+            self.assertEqual(omega_conf_to_dataclass(config.actor_rollout_ref.rollout).n, 8)
+            self.assertTrue(config.actor_rollout_ref.rollout.free_cache_engine)
+            self.assertFalse(config.trainer.val_before_train)
+            self.assertLess(config.trainer.test_freq, 0)
+
+
+class RewardHookTests(unittest.IsolatedAsyncioTestCase):
+    async def test_actual_reward_loop_uses_structured_evidence_and_writes_audit(self):
+        from tensordict import TensorDict
+        from verl import DataProto
+        from verl.experimental.reward.reward_loop.naive import NaiveRewardLoopManager
+        from OmniaRL.reward import compute_score
+
+        task = normalize_task(make_task())
+        evidence = {"task_text": task["task"], "init_state": {}, "final_state": {}, "messages": [],
+                    "trajectory": [], "rubrics": task["rubrics"], "lang": "en", "global_id": "0",
+                    "rollout_id": "hook-test", "task_sha256": "test", "termination_reason": "USER_STOP"}
+        for key in ("truncated", "tool_calls", "tool_errors", "assistant_turns", "observation_truncations",
+                    "model_tokens", "prompt_tokens", "response_tokens"):
+            evidence[key] = 0
+        seen = []
+
+        class FakeClient:
+            def __init__(self, **kwargs):
+                self.chat = SimpleNamespace(completions=self)
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *args):
+                return None
+            async def create(self, **kwargs):
+                seen.append(kwargs)
+                items = [{**r, "passed": True, "earned_score": r["points"]} for r in task["rubrics"]]
+                content = json.dumps({"items": items, "earned_score": 3, "total_score": 3, "avg_result": 1})
+                return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))],
+                                       usage=SimpleNamespace(total_tokens=23))
+
+        with tempfile.TemporaryDirectory() as root:
+            async def reward_fn(**kwargs):
+                return await compute_score(**kwargs, audit_dir=root, attempts=1)
+            data = DataProto(batch=TensorDict({"responses": torch.tensor([[1]]),
+                                              "attention_mask": torch.tensor([[1, 1]])}, batch_size=1),
+                             non_tensor_batch={"data_source": np.array(["omniabench_dag_s"], dtype=object),
+                                               "reward_model": np.array([{"ground_truth": "rubric"}], dtype=object),
+                                               "extra_info": np.array([{}], dtype=object),
+                                               "tool_extra_fields": np.array([{"omni_evidence": evidence}], dtype=object)})
+            manager = NaiveRewardLoopManager(OmegaConf.create({}), SimpleNamespace(decode=lambda *a, **k: "ignored"), reward_fn)
+            settings = {"OMNIARL_JUDGE_MODEL": "deepseek-offline-test", "OMNIARL_JUDGE_BASE_URL": "http://unused.invalid/v1",
+                        "OMNIARL_JUDGE_API_KEY": "offline-test-placeholder"}
+            with patch.dict(os.environ, settings), patch("openai.AsyncOpenAI", FakeClient):
+                result = await manager.run_single(data)
+            self.assertEqual(result["reward_score"], 1.0)
+            self.assertEqual(result["reward_extra_info"]["full_success"], 1.0)
+            self.assertEqual(seen[0]["extra_body"], {"thinking": {"type": "disabled"}})
+            self.assertEqual(seen[0]["temperature"], 0.0)
+            audit = json.loads((Path(root) / "hook-test.json").read_text())
+            self.assertEqual(audit["status"], "scored")
+            self.assertEqual(audit["grade"]["judge_meta"]["total_tokens"], 23)
+
+
+class SGLangBudgetTests(unittest.IsolatedAsyncioTestCase):
+    async def test_real_server_honors_turn_budget_and_preserves_input_parameters(self):
+        from verl.workers.rollout.sglang_rollout.async_sglang_server import SGLangHttpServer
+
+        class Manager:
+            def __init__(self):
+                self.request = None
+            async def generate_request(self, request, _):
+                self.request = request
+                yield {"output_ids": [1], "meta_info": {}}
+
+        cls = SGLangHttpServer.__ray_metadata__.modified_class
+        server = cls.__new__(cls)
+        server.config = SimpleNamespace(response_length=200, max_model_len=500)
+        server.tokenizer_manager = Manager()
+        params = {"max_new_tokens": 7, "logprobs": False}
+        await server.generate(prompt_ids=[1, 2], sampling_params=params, request_id="test")
+        self.assertEqual(server.tokenizer_manager.request.sampling_params["max_new_tokens"], 7)
+        self.assertEqual(params, {"max_new_tokens": 7, "logprobs": False})
+        await server.generate(prompt_ids=[1] * 497, sampling_params=params, request_id="test")
+        self.assertEqual(server.tokenizer_manager.request.sampling_params["max_new_tokens"], 2)
+        with self.assertRaises(ValueError):
+            await server.generate(prompt_ids=[1] * 499, sampling_params=params, request_id="test")
+
+
+if __name__ == "__main__":
+    unittest.main()
