@@ -6,13 +6,21 @@ OMNIARL_PROJECT_ROOT="$(cd "$OMNIARL_REPO_ROOT/.." && pwd)"
 export OMNIARL_REPO_ROOT
 export OMNIABENCH_EVALUATION_ROOT="${OMNIABENCH_EVALUATION_ROOT:-$OMNIARL_PROJECT_ROOT/OmniaBench/evaluation}"
 RL_ENV_PREFIX="${RL_ENV_PREFIX:-/data/home/chengyushen/envs/gyz_rl}"
+RL_CONDA_BASE="${RL_CONDA_BASE:-/data/home/chengyushen/miniconda3}"
 if [[ ! -x "$RL_ENV_PREFIX/bin/python" ]]; then
     echo "Missing RL environment: $RL_ENV_PREFIX" >&2
     exit 1
 fi
-export PATH="$RL_ENV_PREFIX/bin:$PATH"
+if [[ ! -r "$RL_CONDA_BASE/etc/profile.d/conda.sh" ]]; then
+    echo "Missing Conda initialization: $RL_CONDA_BASE/etc/profile.d/conda.sh" >&2
+    exit 1
+fi
+# Load the compiler and cache activation hooks used by the environment setup.
+# FlashInfer JIT needs the Conda CXX to find this environment's CUDA libraries.
+source "$RL_CONDA_BASE/etc/profile.d/conda.sh"
+conda activate "$RL_ENV_PREFIX"
 export CUDA_HOME="$RL_ENV_PREFIX"
-export LD_LIBRARY_PATH="$RL_ENV_PREFIX/lib:${LD_LIBRARY_PATH:-}"
+export LD_LIBRARY_PATH="$RL_ENV_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export PYTHONPATH="$OMNIARL_REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONDONTWRITEBYTECODE=1
 export TOKENIZERS_PARALLELISM=false

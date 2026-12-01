@@ -4,10 +4,11 @@
 # Usage: bash setup_rl_env_h200_236.sh [--verify-only | --install-only]
 # Activate: source ~/miniconda3/etc/profile.d/conda.sh
 #           conda activate /data/home/chengyushen/envs/gyz_rl
+# Training launchers must also activate Conda to load the compiler and cache hooks.
 # For the eventual training launch, pass this Hydra override explicitly:
-#   +ray_kwargs.ray_init._temp_dir=/data/home/chengyushen/.cache/rl-h200-236
+#   +ray_kwargs.ray_init._temp_dir=/data/home/chengyushen/.ray
 # The long home path plus Ray's default nested /ray/session_... path can exceed
-# Linux's Unix socket path limit. Verification uses the shorter root above.
+# Linux's Unix socket path limit. Local verification disables the Dashboard.
 # No `set -u`: conda CUDA activation hooks reference optional unset variables.
 set -eo pipefail
 
@@ -63,6 +64,15 @@ export LD_LIBRARY_PATH="$ENV_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 python -c 'import sys; assert sys.version_info[:2] == (3, 12), sys.version'
 nvcc --version
 nvcc --version | grep -q 'release 12.8'
+# FlashInfer 0.3.1 links with -lcudart and only adds CUDA_HOME/lib64 itself.
+# Conda installs libcudart in lib/; its activated compiler supplies that search path.
+rl_cxx="${CXX:-c++}"
+rl_cudart_path="$("$rl_cxx" -print-file-name=libcudart.so)"
+if [[ ! -f "$rl_cudart_path" ]]; then
+    echo "Compiler $rl_cxx cannot find libcudart.so; check the Conda compiler activation hooks." >&2
+    exit 1
+fi
+echo "FlashInfer linker: $rl_cxx; CUDA runtime: $rl_cudart_path"
 
 if [[ "$MODE" != --verify-only ]]; then
     # Constraints apply from the first resolution; unrelated packages cannot upgrade the core stack.
@@ -78,6 +88,10 @@ torchdata==0.11.0
 sglang==0.5.2
 sgl-kernel==0.3.9.post2
 flashinfer-python==0.3.1
+# SGLang's FA3 entry also imports its optional FA4 code, written for DSL 4.1.
+# Newer cuDNN Frontend pulls incompatible DSL releases through FlashInfer.
+nvidia-cudnn-frontend==1.13.0
+nvidia-cutlass-dsl==4.1.0
 torch-memory-saver==0.0.8
 flash-attn==2.7.4.post1
 uvicorn==0.40.0
@@ -145,8 +159,28 @@ PY
         'accelerate==1.10.1' 'datasets==4.0.0' 'peft==0.17.1' 'tensordict==0.10.0' \
         'torchdata==0.11.0' 'numpy==1.26.4' 'scipy==1.15.3' 'ray[default]==2.56.0' \
         'fastmcp==3.1.0' 'uvicorn==0.40.0' 'liger-kernel==0.6.2' \
+        'nvidia-cudnn-frontend==1.13.0' 'nvidia-cutlass-dsl==4.1.0' \
         hydra-core codetiming dill pybind11 pylatexenc math-verify latex2sympy2-extended \
         'pandas==2.2.3' 'pyarrow==20.0.0' wandb tensorboard jsonlines
+
+    # DSL 4.1 is self-contained. pip leaves the disjoint 4.8 split packages behind
+    # when downgrading an existing environment; remove those obsolete packages.
+    python - <<'PY'
+import importlib.metadata as md
+import subprocess
+import sys
+
+obsolete = []
+for name in ('nvidia-cutlass-dsl-libs-cu12', 'nvidia-cutlass-dsl-libs-cu13',
+             'nvidia-cutlass-dsl-libs-base', 'nvidia-cutlass-dsl-libs-core'):
+    try:
+        md.version(name)
+    except md.PackageNotFoundError:
+        continue
+    obsolete.append(name)
+if obsolete:
+    subprocess.run([sys.executable, '-m', 'pip', 'uninstall', '--yes', *obsolete], check=True)
+PY
 
     echo '[4/6] Editable local verl (its sglang extra incorrectly selects 0.5.5 for this recipe)'
     python -m pip install --no-input --no-build-isolation --no-deps -e "$REPO/verl"
@@ -230,10 +264,12 @@ print('All core constraints and effective SGLang runtime requirements match', fl
 
 versions = {name: md.version(name) for name in [
     'torch', 'transformers', 'sglang', 'sgl-kernel', 'flashinfer-python',
+    'nvidia-cudnn-frontend', 'nvidia-cutlass-dsl',
     'flash-attn', 'ray', 'fastmcp', 'mcp', 'uvicorn', 'numpy', 'scipy', 'tensordict']}
 print(json.dumps(versions, indent=2), flush=True)
 for module in [
     'sgl_kernel', 'flashinfer', 'fastmcp', 'verl.trainer.main_ppo',
+    'sgl_kernel.flash_attn', 'sglang.srt.layers.attention.flashattention_backend',
     'verl.workers.fsdp_workers', 'verl.experimental.agent_loop.tool_agent_loop',
     'verl.workers.rollout.sglang_rollout.async_sglang_server',
     'sglang.srt.models.qwen3', 'EnvFactory.reward.tool_reward_fcn',
@@ -361,4 +397,4 @@ PY
 fi
 echo "Completed. Records: $RUN_DIR"
 echo "Activate: conda activate $ENV_PREFIX"
-echo "Training Ray override: +ray_kwargs.ray_init._temp_dir=$CACHE_ROOT"
+echo "Training Ray override: +ray_kwargs.ray_init._temp_dir=/data/home/chengyushen/.ray"
