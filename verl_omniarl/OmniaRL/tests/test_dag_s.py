@@ -626,6 +626,52 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(explicit.omniarl.envs_per_worker, 2)
             self.assertEqual([explicit.omniarl[name] for name in limits], [10000, 4096, 100])
 
+    def test_ray_workers_receive_resolved_environment_paths(self):
+        from hydra import compose, initialize_config_dir
+        from OmniaRL.train import main
+        from verl.trainer import main_ppo
+
+        repo = Path(__file__).resolve().parents[2]
+        evaluation = repo.parent / "OmniaBench" / "evaluation"
+        values = {"OMNIARL_REPO_ROOT": str(repo), "OMNIARL_TRAIN_FILE": "/unused/tasks.json",
+                  "OMNIARL_LOG_ROOT": "/unused/logs", "OMNIARL_OUTPUT_ROOT": "/unused/output",
+                  "OMNIARL_CACHE_ROOT": "/unused/cache", "OMNIARL_RAY_ROOT": "/unused/ray",
+                  "OMNIABENCH_EVALUATION_ROOT": str(evaluation),
+                  "PYTHONPATH": str(repo) + os.pathsep + "/unused/extra modules", "NGPUS_PER_NODE": "1"}
+
+        class RayInitCaptured(Exception):
+            pass
+
+        with patch.dict(os.environ, values), initialize_config_dir(version_base=None, config_dir=str(repo / "OmniaRL/configs")):
+            config = compose(config_name="dag_s_grpo")
+
+            def capture_init(**kwargs):
+                env_vars = kwargs["runtime_env"]["env_vars"]
+                for key in ("OMNIARL_REPO_ROOT", "OMNIABENCH_EVALUATION_ROOT", "PYTHONPATH"):
+                    self.assertEqual(env_vars[key], values[key])
+                self.assertEqual(env_vars["PYTHONDONTWRITEBYTECODE"], "1")
+
+                # Apply the exact environment delivered by upstream, as a Ray worker would.
+                worker_config = deepcopy(config)
+                with patch.dict(os.environ, env_vars):
+                    OmegaConf.resolve(worker_config)
+                    reward_path = worker_config.custom_reward_function.path
+                    agent_path = worker_config.actor_rollout_ref.rollout.agent.agent_loop_config_path
+                    self.assertEqual(reward_path, str(repo / "OmniaRL/reward.py"))
+                    self.assertEqual(agent_path, str(repo / "OmniaRL/configs/agent_loop.yaml"))
+                    self.assertTrue(Path(reward_path).is_file())
+                    self.assertTrue(Path(agent_path).is_file())
+                raise RayInitCaptured
+
+            # Exercise both real entrypoints, stopping before any Ray process is started.
+            with patch("OmniaRL.train.validate_training") as validate, \
+                 patch.object(main_ppo.ray, "is_initialized", return_value=False), \
+                 patch.object(main_ppo.ray, "init", side_effect=capture_init) as ray_init:
+                with self.assertRaises(RayInitCaptured):
+                    main.__wrapped__(config)
+                validate.assert_called_once_with(config)
+                ray_init.assert_called_once()
+
 
 class RewardHookTests(unittest.IsolatedAsyncioTestCase):
     async def test_actual_reward_loop_uses_structured_evidence_and_writes_audit(self):

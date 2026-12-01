@@ -19,8 +19,8 @@ export TOKENIZERS_PARALLELISM=false
 export HF_HUB_OFFLINE=1
 export TRANSFORMERS_OFFLINE=1
 export OMNIARL_CACHE_ROOT="${OMNIARL_CACHE_ROOT:-/data/home/chengyushen/.cache/rl-h200-236/omniarl}"
-# Keep Ray's UNIX socket path short enough for Linux's limit.
-export OMNIARL_RAY_ROOT="${OMNIARL_RAY_ROOT:-/data/home/chengyushen/.cache/rl-h200-236}"
+# Keep Ray's dashboard UNIX sockets below Linux's 107-byte path limit.
+export OMNIARL_RAY_ROOT="${OMNIARL_RAY_ROOT:-/data/home/chengyushen/.ray}"
 export TMPDIR="$OMNIARL_CACHE_ROOT/tmp"
 export OMNIARL_TRAIN_FILE="${OMNIARL_TRAIN_FILE:-$OMNIARL_PROJECT_ROOT/data/rl/dag_s/train.json}"
 OMNIARL_RUN_NAME="${OMNIARL_RUN_NAME:-dag_s_smoke_$(date -u +%Y%m%dT%H%M%SZ)}"

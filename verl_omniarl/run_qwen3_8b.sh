@@ -25,8 +25,8 @@ val_files="${VAL_FILE:-}"
 
 # The old EnvFactory batch of 256 exceeds this 200-task pool.
 # Envfactory原版是256 train batch size，推1训4
-train_batch_size="${TRAIN_BATCH_SIZE:-32}" # TODO 32这里还要再斟酌下
-ppo_mini_batch_size="${PPO_MINI_BATCH_SIZE:-8}"
+train_batch_size="${TRAIN_BATCH_SIZE:-64}"
+ppo_mini_batch_size="${PPO_MINI_BATCH_SIZE:-16}"
 ppo_micro_batch_size_per_gpu=1
 learning_rate=1e-6
 kl_loss_coef=0.001
@@ -38,7 +38,7 @@ max_tool_calls=200 # 这个设置源自omniabench，它的DAG-S默认最多执�
 # in the YAML. All generated tokens and observations share max_response_length.
 
 rollout_tp=1
-rollout_gpu_mem_util=0.6
+rollout_gpu_mem_util=0.7
 rollout_n=8
 rollout_temperature=0.7
 actor_param_offload=True
@@ -47,14 +47,14 @@ ref_param_offload=True
 # Dynamic token batches; tune each budget after GPU acceptance.
 ppo_max_token_len_per_gpu=81920 # (2x(max_prompt_length + max_response_length))
 # Actor update: forward + backward.
-log_prob_max_token_len_per_gpu=81920 # (2x(max_prompt_length + max_response_length))
+log_prob_max_token_len_per_gpu=163840 # (4x(max_prompt_length + max_response_length))
 # Forward-only old-policy and reference log probs.
 agent_workers=8 # verl原有配置
 judge_concurrency=2 # Per reward worker, not a global limit.
 
 total_epochs="${TOTAL_EPOCHS:-10}"
 total_training_steps="${TOTAL_TRAINING_STEPS:-null}" # null: derive from epochs.
-save_freq="${SAVE_FREQ:-20}"
+save_freq="${SAVE_FREQ:-3}"
 test_freq="${TEST_FREQ:-5}" # Only used when VAL_FILE is provided.
 project_name=OmniaRL
 experiment_name="${EXPERIMENT_NAME:-qwen3_8b_dag_s_grpo}"

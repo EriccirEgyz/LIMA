@@ -64,6 +64,12 @@ def main(config: DictConfig):
     validate_training(config)
     from verl.trainer.main_ppo import run_ppo
 
+    # Upstream passes runtime_env to Ray as a plain dict without resolving it.
+    # Resolve here so workers receive real values, not literal ${oc.env:...} strings.
+    runtime_env = config.ray_kwargs.ray_init.get("runtime_env")
+    if runtime_env is not None:
+        OmegaConf.resolve(runtime_env)
+
     run_ppo(config)
 
 
