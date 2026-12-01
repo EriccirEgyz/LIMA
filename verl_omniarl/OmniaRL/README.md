@@ -121,8 +121,14 @@ checkpoint 保存/恢复及截断比例。
 `free_cache_engine=true` 保持开启，保证此版本的异步 rollout 权重同步。
 Ray 使用独立 local 集群和短缓存根目录，脚本不调用全局 `ray stop`。
 
-默认日志为 `LIMA/logs/dag_s_rl/<run>/`，checkpoint 为
-`LIMA/results/dag_s_rl/<run>/checkpoints/`。每条评分轨迹保存到日志目录的 `trajectories/`：
+默认日志为 `LIMA/logs/dag_s_rl/<run>/`。checkpoint 继承 verl 的默认布局：
+`LIMA/verl_omniarl/checkpoints/<project_name>/<experiment_name>/global_step_<step>/`。
+项目名默认为 `OmniaRL`；公共入口的实验名为 `dag_s_smoke`，Qwen3-8B 脚本默认为
+`qwen3_8b_dag_s_grpo`，可用 `EXPERIMENT_NAME` 修改。checkpoint 目录不带启动时间戳，
+同一实验名配合默认 `trainer.resume_mode=auto` 查找已有 checkpoint；独立实验使用不同实验名。
+如需自定义目录，直接传入 `trainer.default_local_dir=/path/to/checkpoints`。
+原先位于 `results/dag_s_rl/` 下的 checkpoint 保留原位，不会自动迁移到新目录。
+每条评分轨迹保存到日志目录的 `trajectories/`：
 
 ```bash
 python -B -m OmniaRL.summarize /path/to/run/trajectories --group-size 8

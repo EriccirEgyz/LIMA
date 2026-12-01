@@ -109,7 +109,6 @@ trainer:
   save_freq: 1
   test_freq: -1
   val_before_train: false
-  default_local_dir: ${oc.env:OMNIARL_OUTPUT_ROOT}/checkpoints
   rollout_data_dir: null
 
 ray_kwargs:

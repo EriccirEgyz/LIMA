@@ -602,7 +602,7 @@ class ConfigTests(unittest.TestCase):
 
         repo = Path(__file__).resolve().parents[2]
         values = {"OMNIARL_REPO_ROOT": str(repo), "OMNIARL_TRAIN_FILE": "/unused/tasks.json",
-                  "OMNIARL_LOG_ROOT": "/unused/logs", "OMNIARL_OUTPUT_ROOT": "/unused/output",
+                  "OMNIARL_LOG_ROOT": "/unused/logs",
                   "OMNIARL_CACHE_ROOT": "/unused/cache", "OMNIARL_RAY_ROOT": "/unused/ray",
                   "OMNIABENCH_EVALUATION_ROOT": "/unused/evaluation", "PYTHONPATH": str(repo),
                   "NGPUS_PER_NODE": "1"}
@@ -634,7 +634,7 @@ class ConfigTests(unittest.TestCase):
         repo = Path(__file__).resolve().parents[2]
         evaluation = repo.parent / "OmniaBench" / "evaluation"
         values = {"OMNIARL_REPO_ROOT": str(repo), "OMNIARL_TRAIN_FILE": "/unused/tasks.json",
-                  "OMNIARL_LOG_ROOT": "/unused/logs", "OMNIARL_OUTPUT_ROOT": "/unused/output",
+                  "OMNIARL_LOG_ROOT": "/unused/logs",
                   "OMNIARL_CACHE_ROOT": "/unused/cache", "OMNIARL_RAY_ROOT": "/unused/ray",
                   "OMNIABENCH_EVALUATION_ROOT": str(evaluation),
                   "PYTHONPATH": str(repo) + os.pathsep + "/unused/extra modules", "NGPUS_PER_NODE": "1"}
