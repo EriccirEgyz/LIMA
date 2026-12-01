@@ -7,7 +7,7 @@ import json
 import time
 from copy import deepcopy
 from uuid import uuid4
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, WeakValueDictionary
 
 from verl.experimental.agent_loop.agent_loop import AgentLoopBase, AgentLoopOutput
 
@@ -76,12 +76,12 @@ def _optional_positive_limit(config, name: str) -> int | None:
 
 class DagSAgentLoop(AgentLoopBase):
     async def run(self, sampling_params: dict, **kwargs) -> AgentLoopOutput:
-        cfg = self.config.omniarl
+        capacity = _optional_positive_limit(self.config.omniarl, "envs_per_worker")
+        if capacity is None:
+            return await self._run_episode(sampling_params, kwargs)
         loop = asyncio.get_running_loop()
-        limits = _LIMITS.setdefault(loop, {})
-        capacity = int(cfg.envs_per_worker)
-        if capacity < 1:
-            raise ValueError("envs_per_worker must be positive")
+        # Active and queued calls hold the semaphore. A strong cache would retain its event loop.
+        limits = _LIMITS.setdefault(loop, WeakValueDictionary())
         semaphore = limits.setdefault(capacity, asyncio.Semaphore(capacity))
         async with semaphore:
             return await self._run_episode(sampling_params, kwargs)

@@ -25,7 +25,7 @@ val_files="${VAL_FILE:-}"
 
 # The old EnvFactory batch of 256 exceeds this 200-task pool.
 # Envfactory原版是256 train batch size，推1训4
-train_batch_size="${TRAIN_BATCH_SIZE:-32}" # 32这里还要再斟酌下
+train_batch_size="${TRAIN_BATCH_SIZE:-32}" # TODO 32这里还要再斟酌下
 ppo_mini_batch_size="${PPO_MINI_BATCH_SIZE:-8}"
 ppo_micro_batch_size_per_gpu=1
 learning_rate=1e-6
@@ -33,7 +33,7 @@ kl_loss_coef=0.001
 max_prompt_length=16384 # 实测DAG-S的200题最长为9551 tokens，198/200题不超过8192
 max_response_length=24576 # 40960-16384 (这里可以考虑下32768-16384)
 # Includes all model turns and tool observations.
-max_tool_calls=200
+max_tool_calls=200 # 这个设置源自omniabench，它的DAG-S默认最多执行200个环境步骤，然后每步在prompt上要求最多进行一次工具调用
 # Per-turn generation, tool-observation and assistant-turn caps default to null
 # in the YAML. All generated tokens and observations share max_response_length.
 
@@ -44,9 +44,12 @@ rollout_temperature=0.7
 actor_param_offload=True
 actor_optimizer_offload=True
 ref_param_offload=True
-max_token_len_per_gpu=81920 # Dynamic token batches; tune after GPU acceptance.
-agent_workers=4
-envs_per_worker=4
+# Dynamic token batches; tune each budget after GPU acceptance.
+ppo_max_token_len_per_gpu=81920 # (2x(max_prompt_length + max_response_length))
+# Actor update: forward + backward.
+log_prob_max_token_len_per_gpu=81920 # (2x(max_prompt_length + max_response_length))
+# Forward-only old-policy and reference log probs.
+agent_workers=8 # verl原有配置
 judge_concurrency=2 # Per reward worker, not a global limit.
 
 total_epochs="${TOTAL_EPOCHS:-10}"
@@ -92,7 +95,7 @@ DATA=(
     "data.max_prompt_length=${max_prompt_length}"
     "data.max_response_length=${max_response_length}"
     data.return_raw_chat=True
-    data.filter_overlong_prompts=False
+    data.filter_overlong_prompts=True
     data.truncation=error
 )
 
@@ -109,7 +112,7 @@ ACTOR=(
     "actor_rollout_ref.actor.ppo_mini_batch_size=${ppo_mini_batch_size}"
     "actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=${ppo_micro_batch_size_per_gpu}"
     actor_rollout_ref.actor.use_dynamic_bsz=True
-    "actor_rollout_ref.actor.ppo_max_token_len_per_gpu=${max_token_len_per_gpu}"
+    "actor_rollout_ref.actor.ppo_max_token_len_per_gpu=${ppo_max_token_len_per_gpu}"
     actor_rollout_ref.actor.use_kl_loss=True
     "actor_rollout_ref.actor.kl_loss_coef=${kl_loss_coef}"
     actor_rollout_ref.actor.kl_loss_type=low_var_kl
@@ -128,7 +131,7 @@ ROLLOUT=(
     actor_rollout_ref.rollout.free_cache_engine=True
     actor_rollout_ref.rollout.calculate_log_probs=True
     actor_rollout_ref.rollout.log_prob_use_dynamic_bsz=True
-    "actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu=${max_token_len_per_gpu}"
+    "actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu=${log_prob_max_token_len_per_gpu}"
     "actor_rollout_ref.rollout.agent.num_workers=${agent_workers}"
     actor_rollout_ref.rollout.multi_turn.format=qwen3
     actor_rollout_ref.rollout.val_kwargs.n=1
@@ -140,11 +143,10 @@ REF=(
     actor_rollout_ref.ref.strategy=fsdp2
     "actor_rollout_ref.ref.fsdp_config.param_offload=${ref_param_offload}"
     actor_rollout_ref.ref.log_prob_use_dynamic_bsz=True
-    "actor_rollout_ref.ref.log_prob_max_token_len_per_gpu=${max_token_len_per_gpu}"
+    "actor_rollout_ref.ref.log_prob_max_token_len_per_gpu=${log_prob_max_token_len_per_gpu}"
 )
 
 ENVIRONMENT_AND_REWARD=(
-    "omniarl.envs_per_worker=${envs_per_worker}"
     "omniarl.max_tool_calls=${max_tool_calls}"
     "custom_reward_function.reward_kwargs.concurrency=${judge_concurrency}"
 )

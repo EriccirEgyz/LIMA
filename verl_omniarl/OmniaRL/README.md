@@ -145,9 +145,19 @@ python -B -m OmniaRL.summarize /path/to/run/trajectories --group-size 8
 | prompt / 总 response 预算 | `16384` / `24576` |
 | 工具调用上限 | `200` |
 | 单轮生成 / 单条工具返回 / assistant 轮数额外上限 | 均为 `null`，默认关闭 |
+| AgentLoop worker 数 / 每 worker 的 episode 并发上限 | `8` / `null`，默认不额外限流 |
 | SGLang 显存比例 / actor 参数和优化器 offload | `0.6` / 开启 |
 | epochs / 总步数 / 保存间隔 | `10` / 按 epochs 计算 / 每 `20` 步 |
 | 验证 | 未指定 `VAL_FILE` 时关闭 |
+
+`omniarl.envs_per_worker` 为可选资源限制：缺省或 `null` 时沿用 verl 的轨迹调度，
+正整数才限制每个 worker 同时执行的完整 episode 数；其余轨迹排队。
+例如 8 个 worker 配合 `omniarl.envs_per_worker=4`，最多同时执行 32 条 episode。
+需要时通过命令行显式启用，可先查看配置：
+
+```bash
+bash run_qwen3_8b.sh omniarl.envs_per_worker=4 --cfg job --resolve
+```
 
 这些是待做 GPU 验收的起始参数。完整 DAG-S 轨迹需要容纳多次工具调用，
 因此没有照搬旧脚本的 response `8192`；旧 batch `256` 大于目前的200题，

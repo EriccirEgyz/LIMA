@@ -72,7 +72,7 @@ actor_rollout_ref:
     log_prob_use_dynamic_bsz: true
     log_prob_max_token_len_per_gpu: 81920
     agent:
-      num_workers: 4
+      num_workers: 8
       default_agent_loop: dag_s_agent
       agent_loop_config_path: ${oc.env:OMNIARL_REPO_ROOT}/OmniaRL/configs/agent_loop.yaml
     multi_turn:
@@ -125,7 +125,8 @@ ray_kwargs:
 
 omniarl:
   runtime_root: ${oc.env:OMNIARL_CACHE_ROOT}/episodes
-  envs_per_worker: 4
+  # Optional concurrent episodes per agent worker; null adds no episode limit.
+  envs_per_worker: null
   env_seed: 42
   tool_timeout_seconds: 60
   max_tool_calls: 200

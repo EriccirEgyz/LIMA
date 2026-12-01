@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import os
 import tempfile
@@ -9,6 +10,7 @@ from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from weakref import ref
 
 import numpy as np
 import torch
@@ -73,7 +75,7 @@ def configuration(runtime_root):
                  "apply_chat_template_kwargs": {"enable_thinking": True}},
         "actor_rollout_ref": {"rollout": {"prompt_length": 4096, "response_length": 1024}},
         "reward_model": {"enable": False, "enable_resource_pool": False},
-        "omniarl": {"envs_per_worker": 2, "runtime_root": runtime_root, "env_seed": 42,
+        "omniarl": {"envs_per_worker": None, "runtime_root": runtime_root, "env_seed": 42,
                     "tool_timeout_seconds": 15, "max_assistant_turns": None, "max_tool_calls": 10,
                     "max_new_tokens_per_turn": None, "max_tool_response_tokens": None},
     })
@@ -99,6 +101,157 @@ class FakeServer:
         ids = ids[:sampling_params["max_new_tokens"]]
         self.generated.append(ids)
         return SimpleNamespace(token_ids=ids, log_probs=[-0.25] * len(ids))
+
+
+class EnvironmentConcurrencyTests(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def make_agent(settings, episode):
+        agent = object.__new__(DagSAgentLoop)
+        agent.config = OmegaConf.create({"omniarl": settings})
+        agent._run_episode = episode
+        return agent
+
+    async def check_peak(self, settings, expected):
+        gate = asyncio.Event()
+        active = peak = 0
+
+        async def episode(params, kwargs):
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            try:
+                await gate.wait()
+                await asyncio.sleep(0)
+                return kwargs["index"]
+            finally:
+                active -= 1
+
+        jobs = [asyncio.create_task(self.make_agent(settings, episode).run({}, index=i)) for i in range(16)]
+        try:
+            await asyncio.sleep(0)
+            self.assertEqual(active, expected)
+            gc.collect()  # Live calls must keep sharing the optional semaphore.
+        finally:
+            gate.set()
+            results = await asyncio.wait_for(asyncio.gather(*jobs), timeout=5)
+        self.assertEqual(results, list(range(16)))
+        self.assertEqual((active, peak), (0, expected))
+
+    async def test_missing_and_null_do_not_limit_episodes(self):
+        for settings in ({}, {"envs_per_worker": None}):
+            with self.subTest(settings=settings):
+                await self.check_peak(settings, 16)
+
+    async def test_positive_limit_is_shared_by_distinct_agent_instances(self):
+        await self.check_peak({"envs_per_worker": 2}, 2)
+
+    async def test_episode_exception_releases_slot_and_propagates(self):
+        gate = asyncio.Event()
+        entered = []
+        failure = RuntimeError("episode failed")
+
+        async def episode(params, kwargs):
+            index = kwargs["index"]
+            entered.append(index)
+            if index == 0:
+                await gate.wait()
+                raise failure
+            return index
+
+        jobs = [asyncio.create_task(self.make_agent({"envs_per_worker": 1}, episode).run({}, index=i))
+                for i in range(2)]
+        try:
+            await asyncio.sleep(0)
+            self.assertEqual(entered, [0])
+        finally:
+            gate.set()
+            results = await asyncio.wait_for(asyncio.gather(*jobs, return_exceptions=True), timeout=5)
+        self.assertIs(results[0], failure)
+        self.assertEqual(results[1], 1)
+
+    async def test_cancelled_waiter_does_not_consume_a_slot(self):
+        for cancel_on_wakeup in (False, True):
+            with self.subTest(cancel_on_wakeup=cancel_on_wakeup):
+                gate = asyncio.Event()
+                entered = []
+
+                async def episode(params, kwargs):
+                    index = kwargs["index"]
+                    entered.append(index)
+                    if index == 0:
+                        await gate.wait()
+                        if cancel_on_wakeup:
+                            asyncio.get_running_loop().call_soon(jobs[1].cancel)
+                    return index
+
+                jobs = [asyncio.create_task(self.make_agent({"envs_per_worker": 1}, episode).run({}, index=i))
+                        for i in range(3)]
+                try:
+                    await asyncio.sleep(0)
+                    self.assertEqual(entered, [0])
+                    if not cancel_on_wakeup:
+                        jobs[1].cancel()
+                finally:
+                    gate.set()
+                    results = await asyncio.wait_for(asyncio.gather(*jobs, return_exceptions=True), timeout=5)
+                self.assertEqual(entered, [0, 2])
+                self.assertIsInstance(results[1], asyncio.CancelledError)
+                self.assertEqual((results[0], results[2]), (0, 2))
+
+    async def test_cancelled_episode_holds_slot_until_cleanup_finishes(self):
+        running = asyncio.Event()
+        cleanup_started = asyncio.Event()
+        cleanup_finished = asyncio.Event()
+        entered = []
+
+        async def episode(params, kwargs):
+            index = kwargs["index"]
+            entered.append(index)
+            if index == 0:
+                running.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cleanup_started.set()
+                    await cleanup_finished.wait()
+            return index
+
+        jobs = [asyncio.create_task(self.make_agent({"envs_per_worker": 1}, episode).run({}, index=i))
+                for i in range(2)]
+        try:
+            await asyncio.wait_for(running.wait(), timeout=5)
+            jobs[0].cancel()
+            await asyncio.wait_for(cleanup_started.wait(), timeout=5)
+            await asyncio.sleep(0)
+            self.assertEqual(entered, [0])
+        finally:
+            cleanup_finished.set()
+            if not jobs[0].cancelling():
+                jobs[0].cancel()
+            results = await asyncio.wait_for(asyncio.gather(*jobs, return_exceptions=True), timeout=5)
+        self.assertIsInstance(results[0], asyncio.CancelledError)
+        self.assertEqual(results[1], 1)
+
+
+class EnvironmentConcurrencyLifecycleTests(unittest.TestCase):
+    def test_contended_semaphore_does_not_retain_closed_event_loops(self):
+        loop_refs = []
+
+        async def compete():
+            loop_refs.append(ref(asyncio.get_running_loop()))
+
+            async def episode(params, kwargs):
+                await asyncio.sleep(0)
+                return kwargs["index"]
+
+            agents = [EnvironmentConcurrencyTests.make_agent({"envs_per_worker": 1}, episode) for _ in range(3)]
+            results = await asyncio.gather(*(agent.run({}, index=i) for i, agent in enumerate(agents)))
+            self.assertEqual(results, [0, 1, 2])
+
+        for _ in range(2):
+            asyncio.run(compete())
+        gc.collect()
+        self.assertTrue(all(loop_ref() is None for loop_ref in loop_refs))
 
 
 class EnvironmentTests(unittest.IsolatedAsyncioTestCase):
@@ -358,7 +511,7 @@ class RolloutTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_invalid_optional_limits_fail_before_environment_start(self):
         with tempfile.TemporaryDirectory() as root:
-            for name in ("max_new_tokens_per_turn", "max_tool_response_tokens", "max_assistant_turns"):
+            for name in ("envs_per_worker", "max_new_tokens_per_turn", "max_tool_response_tokens", "max_assistant_turns"):
                 for value in (0, -1, 1.5, True, "4096"):
                     with self.subTest(name=name, value=value), patch("OmniaRL.agent_loop.AsyncEnvSession") as env:
                         with self.assertRaisesRegex(ValueError, name):
@@ -462,12 +615,15 @@ class ConfigTests(unittest.TestCase):
             self.assertFalse(config.trainer.val_before_train)
             self.assertLess(config.trainer.test_freq, 0)
             self.assertEqual(config.omniarl.max_tool_calls, 200)
+            self.assertIsNone(config.omniarl.envs_per_worker)
             limits = ("max_new_tokens_per_turn", "max_tool_response_tokens", "max_assistant_turns")
             for name in limits:
                 self.assertIsNone(config.omniarl[name])
             explicit = compose(config_name="dag_s_grpo", overrides=[
+                "omniarl.envs_per_worker=2",
                 "omniarl.max_new_tokens_per_turn=10000", "omniarl.max_tool_response_tokens=4096",
                 "omniarl.max_assistant_turns=100"])
+            self.assertEqual(explicit.omniarl.envs_per_worker, 2)
             self.assertEqual([explicit.omniarl[name] for name in limits], [10000, 4096, 100])
 
 
