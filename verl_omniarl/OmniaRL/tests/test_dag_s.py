@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import io
 import json
 import os
 import tempfile
 import unittest
 from copy import deepcopy
+from datetime import date, datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -19,7 +22,8 @@ from omegaconf import OmegaConf
 from OmniaRL.agent_loop import DagSAgentLoop, ModelOutputError, parse_reply
 from OmniaRL.dataset import DagSDataset
 from OmniaRL.env import AsyncEnvSession, EnvironmentError
-from OmniaRL.reward import JudgeError, judge_evidence
+from OmniaRL.reward import JudgeError, judge_evidence, judge_messages
+from OmniaRL.runtime import json_compatible, write_json
 from OmniaRL.tasks import normalize_task, public_prompt
 
 
@@ -101,6 +105,72 @@ class FakeServer:
         ids = ids[:sampling_params["max_new_tokens"]]
         self.generated.append(ids)
         return SimpleNamespace(token_ids=ids, log_probs=[-0.25] * len(ids))
+
+
+class SerializationTests(unittest.TestCase):
+    def test_nested_native_types_and_numpy_values_keep_evidence(self):
+        stamp = datetime(2026, 12, 2, 7, 0, tzinfo=timezone.utc)
+        value = {"dates": [stamp, date(2026, 12, 2)], "members": {"b", "a"}, "empty": set(),
+                 "nested": ({("id", 1): Decimal("1.25")},), "array": np.array([[1, 2], [3, 4]]),
+                 "count": np.int64(4), "flag": np.bool_(True), "callable": len}
+        encoded = json.loads(json.dumps(json_compatible(value)))
+        self.assertEqual(encoded, {"dates": [repr(stamp), "datetime.date(2026, 12, 2)"],
+                                   "members": ["a", "b"], "empty": [],
+                                   "nested": [{"('id', 1)": "Decimal('1.25')"}],
+                                   "array": [[1, 2], [3, 4]], "count": 4, "flag": True,
+                                   "callable": "<callable:builtins.len>"})
+        self.assertIs(value["dates"][0], stamp)
+        self.assertIsInstance(value["members"], set)
+        self.assertIsInstance(value["array"], np.ndarray)
+
+    def test_deep_state_and_shared_references_are_not_truncated(self):
+        value = {"leaf": [True, None, 3.5, "unchanged"]}
+        for _ in range(20):
+            value = {"nested": value}
+        shared = [1, 2]
+        self.assertEqual(json_compatible(value), value)
+        self.assertEqual(json_compatible([shared, shared]), [[1, 2], [1, 2]])
+
+    def test_cycles_and_colliding_keys_fail_with_location(self):
+        cyclic = []
+        cyclic.append(cyclic)
+        with self.assertRaisesRegex(ValueError, r"Circular reference at \$\['state'\]\[0\]"):
+            json_compatible({"state": cyclic})
+        with self.assertRaisesRegex(ValueError, "JSON key collision"):
+            json_compatible({1: "first", "1": "second"})
+
+    def test_worker_reports_task_operation_and_original_error(self):
+        from OmniaRL.env_worker import main
+
+        cyclic = []
+        cyclic.append(cyclic)
+        for serialization_error in (False, True):
+            with self.subTest(serialization_error=serialization_error):
+                session = SimpleNamespace(snapshot=lambda: {"state": cyclic})
+                if not serialization_error:
+                    def fail():
+                        raise TypeError("specific snapshot failure")
+                    session.snapshot = fail
+                requests = [{"op": "reset", "task": {"global_id": 123, "env_id": "test-env", "task_id": "task0"},
+                             "workspace": "unused", "seed": 42}, {"op": "snapshot"}, {"op": "close"}]
+                stdin = io.StringIO("\n".join(json.dumps(request) for request in requests) + "\n")
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with patch("OmniaRL.env_worker.NativeSession", return_value=session), \
+                     patch("sys.stdin", stdin), patch("sys.stdout", stdout), patch("sys.stderr", stderr):
+                    main()
+                replies = [json.loads(line) for line in stdout.getvalue().splitlines()]
+                self.assertEqual(len(replies), 3)
+                self.assertTrue(replies[0]["ok"])
+                self.assertFalse(replies[1]["ok"])
+                self.assertNotIn("result", replies[1])
+                error = replies[1]["error"]
+                self.assertIn("global_id=123", error)
+                self.assertIn("env_id='test-env'", error)
+                self.assertIn("operation=snapshot", error)
+                expected = "Circular reference" if serialization_error else "TypeError: specific snapshot failure"
+                self.assertIn(expected, error)
+                self.assertIn(expected, stderr.getvalue())
+                self.assertTrue(replies[2]["ok"])
 
 
 class EnvironmentConcurrencyTests(unittest.IsolatedAsyncioTestCase):
@@ -306,6 +376,62 @@ class EnvironmentTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(a["observation"]["content"], "changed")
                 self.assertEqual(b["observation"]["content"], "original")
                 self.assertEqual((source / "seed.txt").read_text(), "original")
+
+
+class RealSnapshotTests(unittest.IsolatedAsyncioTestCase):
+    async def test_real_tool_mutations_survive_rpc_judge_and_audit(self):
+        source = Path(__file__).resolve().parents[3] / "data/rl/dag_s/train.json"
+        if not source.is_file():
+            self.skipTest("Local DAG-S dataset is required for real environment regression")
+        tasks = {item["global_id"]: item for item in json.loads(source.read_text())}
+        user_id = next(key for key, user in tasks[3000057]["init_config"]["dashboard_users"].items()
+                       if user["role"] in ("ADMIN", "MANAGER", "OPERATOR"))
+        cases = [(3000057, "update_booking_status", {"booking_id": "BKG1", "new_status": "CANCELLED",
+                                                    "user_id": user_id}),
+                 (3000060, "update_user", {"user_id": "user_1", "email": "regression@example.com"}),
+                 (3000164, "mark_media_private", {"media_id": "MED005"})]
+        for global_id, name, arguments in cases:
+            with self.subTest(global_id=global_id), tempfile.TemporaryDirectory() as root:
+                task = normalize_task(tasks[global_id])
+                async with AsyncEnvSession(task, root, timeout=30) as env:
+                    result = await env.request("step", name=name, arguments=arguments)
+                    self.assertFalse(result["info"].get("error_type"))
+                    self.assertIn("'success': True", result["observation"]["content"])
+                    snapshot = await env.request("snapshot")
+                    if global_id == 3000164:
+                        self.assertEqual(snapshot["final_state"]["_private_media"], ["MED005"])
+                        self.assertNotIn("_private_media", snapshot["init_state"])
+                        # A later set.add() still works: serialization did not replace the live set.
+                        await env.request("step", name=name, arguments={"media_id": "MED006"})
+                        self.assertEqual((await env.request("snapshot"))["final_state"]["_private_media"],
+                                         ["MED005", "MED006"])
+                        marker = "MED005"
+                    else:
+                        old_logs = snapshot["init_state"]["audit_logs"]
+                        new_logs = snapshot["final_state"]["audit_logs"]
+                        added = set(new_logs) - set(old_logs)
+                        self.assertEqual(len(added), 1)
+                        marker = new_logs[added.pop()]["timestamp"]
+                        self.assertTrue(marker.startswith("datetime.datetime("))
+                    self.assertEqual(snapshot["trajectory"][-1]["action"]["name"], name)
+                self.assertEqual(list(Path(root).iterdir()), [])
+
+                evidence = {**snapshot, "task_text": task["task"], "rubrics": task["rubrics"], "lang": task["lang"],
+                            "messages": [], "global_id": str(global_id), "rollout_id": "regression"}
+                self.assertIn(marker, judge_messages(evidence)[0]["content"])
+
+                async def request(messages):
+                    self.assertIn(marker, messages[0]["content"])
+                    items = [{**rubric, "passed": True, "earned_score": rubric["points"]}
+                             for rubric in evidence["rubrics"]]
+                    return {"content": json.dumps({"items": items})}
+
+                grade = await judge_evidence(evidence, request, attempts=1)
+                self.assertEqual(grade["avg_result"], 1.0)
+                path = Path(root) / "audit.json"
+                write_json(path, {"evidence": evidence, "grade": grade})
+                self.assertEqual(json.loads(path.read_text())["evidence"], evidence)
+                self.assertFalse(path.with_suffix(".json.tmp").exists())
 
 
 class RewardTests(unittest.IsolatedAsyncioTestCase):

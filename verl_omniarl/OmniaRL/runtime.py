@@ -38,8 +38,51 @@ def json_default(value):
     raise TypeError(f"Cannot serialize {type(value).__name__}")
 
 
+def json_compatible(value):
+    """Copy environment evidence into JSON types without truncating nested state.
+
+    Follow native OmniaBench's representations: string keys, sorted sets,
+    callable descriptions and repr() for dates/other objects. Preserve the
+    existing array/scalar conversions. Reject cycles and key collisions
+    instead of silently dropping evidence. Never mutate the live environment.
+    """
+    active = set()
+
+    def convert(item, path):
+        if item is None or isinstance(item, (str, int, float, bool)):
+            return item
+        identity = id(item)
+        if identity in active:
+            raise ValueError(f"Circular reference at {path}")
+        active.add(identity)
+        try:
+            if isinstance(item, dict):
+                result = {}
+                for key, child in item.items():
+                    name = str(key)
+                    if name in result:
+                        raise ValueError(f"JSON key collision at {path}[{name!r}]")
+                    result[name] = convert(child, f"{path}[{name!r}]")
+                return result
+            if isinstance(item, (list, tuple, set, frozenset)):
+                sequence = sorted(item, key=str) if isinstance(item, (set, frozenset)) else item
+                return [convert(child, f"{path}[{index}]") for index, child in enumerate(sequence)]
+            if hasattr(item, "tolist") or hasattr(item, "item"):
+                return convert(json_default(item), path)
+            if callable(item):
+                module = str(getattr(item, "__module__", "") or "")
+                name = str(getattr(item, "__name__", "") or getattr(item, "__qualname__", "")
+                           or type(item).__name__)
+                return f"<callable:{module}.{name}>".strip(".")
+            return repr(item)
+        finally:
+            active.remove(identity)
+
+    return convert(value, "$")
+
+
 def write_json(path: Path, value) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2, default=json_default) + "\n")
+    temporary.write_text(json.dumps(json_compatible(value), ensure_ascii=False, indent=2) + "\n")
     temporary.replace(path)
