@@ -45,7 +45,7 @@ actor_param_offload=True
 actor_optimizer_offload=True
 ref_param_offload=True
 # Dynamic token batches; tune each budget after GPU acceptance.
-ppo_max_token_len_per_gpu=81920 # (2x(max_prompt_length + max_response_length))
+ppo_max_token_len_per_gpu=40960 # (1x(max_prompt_length + max_response_length))
 # Actor update: forward + backward.
 log_prob_max_token_len_per_gpu=163840 # (4x(max_prompt_length + max_response_length))
 # Forward-only old-policy and reference log probs.
@@ -109,6 +109,8 @@ MODEL=(
 ACTOR=(
     actor_rollout_ref.actor.strategy=fsdp2
     "actor_rollout_ref.actor.optim.lr=${learning_rate}"
+    # Avoid AdamW foreach temporaries during the optimizer step.
+    'actor_rollout_ref.actor.optim.override_optimizer_config={foreach:false}'
     "actor_rollout_ref.actor.ppo_mini_batch_size=${ppo_mini_batch_size}"
     "actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=${ppo_micro_batch_size_per_gpu}"
     actor_rollout_ref.actor.use_dynamic_bsz=True

@@ -833,5 +833,60 @@
       "history": "history",
       "system": "system"
     }
+  },
+  "dag_s55_spbench25_32k": {
+    "file_name": "dag_s55_spbench25_32k.json",
+    "formatting": "alpaca",
+    "columns": {
+      "prompt": "instruction",
+      "query": "input",
+      "response": "output",
+      "history": "history",
+      "system": "system"
+    }
+  },
+  "dag_s_sft_v3": {
+    "file_name": "dag_s_sft_v3.json",
+    "formatting": "alpaca",
+    "columns": {
+      "prompt": "instruction",
+      "query": "input",
+      "response": "output",
+      "history": "history",
+      "system": "system"
+    }
+  },
+  "dag_s115_spbench12_sft_32k": {
+    "file_name": "dag_s115_spbench12_sft_32k.json",
+    "formatting": "alpaca",
+    "columns": {
+      "prompt": "instruction",
+      "query": "input",
+      "response": "output",
+      "history": "history",
+      "system": "system"
+    }
+  },
+  "dag_s95_spbench32_sft_32k": {
+    "file_name": "dag_s95_spbench32_sft_32k.json",
+    "formatting": "alpaca",
+    "columns": {
+      "prompt": "instruction",
+      "query": "input",
+      "response": "output",
+      "history": "history",
+      "system": "system"
+    }
+  },
+  "dag_s64_spbench63_sft_32k": {
+    "file_name": "dag_s64_spbench63_sft_32k.json",
+    "formatting": "alpaca",
+    "columns": {
+      "prompt": "instruction",
+      "query": "input",
+      "response": "output",
+      "history": "history",
+      "system": "system"
+    }
   }
 }
