@@ -3,22 +3,32 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import math
 import os
+import random
 import time
+from email.utils import mktime_tz, parsedate_tz
 from pathlib import Path
 from weakref import WeakKeyDictionary
 
-from OmniaRL.runtime import digest, load_runtime, write_json
+from OmniaRL.runtime import JudgeError, digest, load_runtime, write_json
 
 _LIMITS = WeakKeyDictionary()
+_LOG = logging.getLogger(__name__)
 
 
-class JudgeError(RuntimeError):
-    """Invalid infrastructure/judgement; no training reward may be emitted."""
-
-    def __init__(self, message, attempt_logs=None):
-        super().__init__(message)
-        self.attempt_logs = attempt_logs or []
+def _retry_after_seconds(value) -> float:
+    """Accept Retry-After seconds or an HTTP date; ignore malformed headers."""
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        try:
+            date = parsedate_tz(value) if value else None
+            seconds = mktime_tz(date) - time.time() if date else 0
+        except (TypeError, ValueError, OverflowError):
+            return 0
+    return max(0, seconds) if math.isfinite(seconds) else 0
 
 
 def judge_messages(evidence: dict) -> list[dict]:
@@ -36,19 +46,44 @@ def judge_messages(evidence: dict) -> list[dict]:
     )}]
 
 
-async def judge_evidence(evidence: dict, request, *, attempts: int = 3, timeout: float = 120) -> dict:
-    """request(messages) is injectable for offline tests, never a training CLI fallback."""
+async def judge_evidence(evidence: dict, request, *, attempts: int = 8, timeout: float = 120,
+                         total_timeout: float = 600) -> dict:
+    """Bound requests and backoff after acquiring the worker's concurrency slot.
+
+    request(messages) is injectable for offline tests, never a training CLI fallback.
+    """
     load_runtime()
+    from openai import APIConnectionError, APIStatusError
     from result_evaluator import _extract_json_obj, _normalize_rubric_eval_obj
 
-    if attempts < 1 or timeout <= 0:
-        raise ValueError("Judge attempts and timeout must be positive")
+    if attempts < 1 or any(not math.isfinite(value) or value <= 0 for value in (timeout, total_timeout)):
+        raise ValueError("Judge attempts and finite timeouts must be positive")
     messages = judge_messages(evidence)
-    logs, usage_tokens = [], 0
+    logs, usage_tokens, invalid_responses = [], 0, 0
     start = time.monotonic()
+    reason = "attempt limit reached"
     for attempt in range(1, attempts + 1):
+        remaining = total_timeout - (time.monotonic() - start)
+        if remaining <= 0:
+            reason = "total timeout reached"
+            break
+        request_start = time.monotonic()
+        retry_after = 0
         try:
-            response = await asyncio.wait_for(request(messages), timeout=timeout)
+            response = await asyncio.wait_for(request(messages), timeout=min(timeout, remaining))
+        except (TimeoutError, ConnectionError, APIConnectionError, APIStatusError) as exc:
+            status = getattr(exc, "status_code", None)
+            headers = getattr(getattr(exc, "response", None), "headers", {})
+            logs.append({"attempt": attempt, "error": type(exc).__name__, "http_status": status,
+                         "request_id": getattr(exc, "request_id", None) or headers.get("x-request-id"),
+                         "elapsed_seconds": time.monotonic() - request_start})
+            if isinstance(exc, APIStatusError) and not (status in (408, 409, 429) or 500 <= status < 600):
+                reason = f"non-retryable HTTP {status}"
+                break
+            retry_after = _retry_after_seconds(headers.get("retry-after"))
+            if retry_after:
+                logs[-1]["retry_after_seconds"] = retry_after
+        else:
             text = response["content"]
             usage_tokens += int(response.get("total_tokens", 0) or 0)
             obj = _extract_json_obj(text)
@@ -56,31 +91,40 @@ async def judge_evidence(evidence: dict, request, *, attempts: int = 3, timeout:
                 normalized, error = None, "No JSON judgement"
             else:
                 normalized, error = _normalize_rubric_eval_obj(obj, evidence["rubrics"])
-            logs.append({"attempt": attempt, "content": text, "validation_error": error})
+            logs.append({"attempt": attempt, "content": text, "validation_error": error,
+                         "elapsed_seconds": time.monotonic() - request_start})
             if normalized is not None:
                 return {**normalized, "judge_meta": {"parse_success": True, "llm_calls": attempt,
                         "total_tokens": usage_tokens, "elapsed_seconds": time.monotonic() - start,
                         "prompt_sha256": digest(messages), "attempt_logs": logs}}
-        except (TimeoutError, ConnectionError) as exc:
-            logs.append({"attempt": attempt, "error": type(exc).__name__})
-        except Exception as exc:
-            # Authentication, configuration and oversized prompts require intervention.
-            status = getattr(exc, "status_code", None)
-            if status in (400, 401, 403, 404, 422):
-                raise JudgeError(f"Judge request rejected (HTTP {status})") from exc
-            from openai import APIConnectionError, APIStatusError, APITimeoutError
-            if not isinstance(exc, (APIConnectionError, APIStatusError, APITimeoutError)):
-                raise
-            logs.append({"attempt": attempt, "error": type(exc).__name__, "http_status": status})
-        if attempt < attempts:
-            await asyncio.sleep(min(2 ** (attempt - 1), 4))
-    raise JudgeError(f"Judge failed after {attempts} attempts; task {evidence['global_id']}, "
-                     f"rollout {evidence['rollout_id']}; last result: {logs[-1].get('validation_error', logs[-1].get('error'))}",
+            invalid_responses += 1
+            if invalid_responses >= 3:
+                reason = "invalid judgement limit reached"
+                break
+        if attempt == attempts:
+            break
+        delay = max(retry_after, min(5 * 2 ** (attempt - 1), 60) * random.uniform(0.8, 1.0))
+        if delay >= total_timeout - (time.monotonic() - start):
+            reason = "total timeout leaves no time for another retry"
+            break
+        logs[-1]["retry_delay_seconds"] = delay
+        _LOG.warning("Judge retry task=%s rollout=%s attempt=%s/%s error=%s HTTP=%s wait=%.1fs",
+                     evidence["global_id"], evidence["rollout_id"], attempt, attempts,
+                     logs[-1].get("error") or logs[-1].get("validation_error"),
+                     logs[-1].get("http_status"), delay)
+        await asyncio.sleep(delay)
+    last = logs[-1] if logs else {}
+    detail = last.get("validation_error") or last.get("error", "no request completed")
+    if last.get("http_status") is not None:
+        detail += f" (HTTP {last['http_status']})"
+    raise JudgeError(f"Judge failed after {len(logs)} attempts ({reason}); task {evidence['global_id']}, "
+                     f"rollout {evidence['rollout_id']}; last result: {detail}",
                      attempt_logs=logs)
 
 
 async def compute_score(data_source, solution_str, ground_truth, extra_info, *, model=None, base_url=None,
-                        timeout=120, attempts=3, concurrency=2, max_tokens=8192, audit_dir=None, **kwargs):
+                        timeout=120, attempts=8, total_timeout=600, concurrency=2, max_tokens=8192,
+                        audit_dir=None, **kwargs):
     del solution_str, ground_truth, kwargs
     if data_source != "omniabench_dag_s":
         raise ValueError(f"Unexpected reward data source: {data_source}")
@@ -117,11 +161,13 @@ async def compute_score(data_source, solution_str, ground_truth, extra_info, *, 
                     return {"content": response.choices[0].message.content or "",
                             "total_tokens": response.usage.total_tokens if response.usage else 0}
 
-                grade = await judge_evidence(evidence, request, attempts=int(attempts), timeout=float(timeout))
+                grade = await judge_evidence(evidence, request, attempts=int(attempts), timeout=float(timeout),
+                                             total_timeout=float(total_timeout))
     except Exception as exc:
         if audit_path:
             write_json(audit_path, {"status": "judge_error", "evidence": evidence,
                                    "judge_model": model, "error_type": type(exc).__name__,
+                                   "error": str(exc) if isinstance(exc, JudgeError) else type(exc).__name__,
                                    "attempt_logs": getattr(exc, "attempt_logs", [])})
         raise
     if audit_path:

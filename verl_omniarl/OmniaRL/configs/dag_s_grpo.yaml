@@ -86,7 +86,8 @@ custom_reward_function:
     model: ${oc.env:OMNIARL_JUDGE_MODEL,null}
     base_url: ${oc.env:OMNIARL_JUDGE_BASE_URL,null}
     timeout: 120
-    attempts: 3
+    attempts: 8
+    total_timeout: 600
     concurrency: 2
     max_tokens: 8192
     audit_dir: ${oc.env:OMNIARL_LOG_ROOT}/trajectories

@@ -5,6 +5,8 @@ import gc
 import io
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from copy import deepcopy
@@ -12,7 +14,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from weakref import ref
 
 import numpy as np
@@ -435,10 +437,25 @@ class RealSnapshotTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RewardTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.enterContext(patch("OmniaRL.reward._LOG"))
+
     def evidence(self):
         task = normalize_task(make_task())
         return {"task_text": task["task"], "init_state": {}, "final_state": {}, "messages": [],
                 "trajectory": [], "rubrics": task["rubrics"], "lang": "en", "global_id": "0", "rollout_id": "test"}
+
+    def valid_response(self):
+        items = [{**r, "passed": True, "earned_score": r["points"]} for r in self.evidence()["rubrics"]]
+        return {"content": json.dumps({"items": items}), "total_tokens": 10}
+
+    @staticmethod
+    def http_error(status, headers=None):
+        import httpx
+        from openai import APIStatusError
+        response = httpx.Response(status, request=httpx.Request("POST", "http://unused.invalid/v1"),
+                                  headers={"x-request-id": "offline-request", **(headers or {})})
+        return APIStatusError("offline error", response=response, body=None)
 
     async def test_weighted_partial_credit_recomputed_from_items(self):
         evidence = self.evidence()
@@ -470,6 +487,173 @@ class RewardTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(20)
         with self.assertRaises(JudgeError):
             await judge_evidence(self.evidence(), request, attempts=1, timeout=0.01)
+
+    async def test_three_504s_can_recover_without_changing_evidence(self):
+        request = AsyncMock(side_effect=[self.http_error(504) for _ in range(3)] + [self.valid_response()])
+        with patch("OmniaRL.reward.asyncio.sleep", new_callable=AsyncMock) as sleep, \
+                patch("OmniaRL.reward.random.uniform", return_value=1):
+            grade = await judge_evidence(self.evidence(), request)
+        self.assertEqual(grade["avg_result"], 1.0)
+        self.assertEqual(grade["judge_meta"]["llm_calls"], 4)
+        self.assertEqual([call.args[0] for call in sleep.await_args_list], [5, 10, 20])
+        self.assertTrue(all(call == request.await_args_list[0] for call in request.await_args_list))
+        log = grade["judge_meta"]["attempt_logs"][0]
+        self.assertEqual(log["http_status"], 504)
+        self.assertEqual(log["request_id"], "offline-request")
+        self.assertGreaterEqual(log["elapsed_seconds"], 0)
+
+    async def test_transient_http_and_connection_errors_are_retried(self):
+        import httpx
+        from openai import APIConnectionError, APITimeoutError
+        http_request = httpx.Request("POST", "http://unused.invalid/v1")
+        errors = [self.http_error(status) for status in (408, 409, 429, 500, 502, 503)]
+        errors += [TimeoutError(), ConnectionError(), APIConnectionError(request=http_request),
+                   APITimeoutError(request=http_request)]
+        for error in errors:
+            with self.subTest(error=type(error).__name__, status=getattr(error, "status_code", None)), \
+                    patch("OmniaRL.reward.asyncio.sleep", new_callable=AsyncMock):
+                request = AsyncMock(side_effect=[error, self.valid_response()])
+                grade = await judge_evidence(self.evidence(), request)
+                self.assertEqual(grade["avg_result"], 1.0)
+                self.assertEqual(request.await_count, 2)
+
+    async def test_non_retryable_http_errors_stop_immediately_with_evidence(self):
+        for status in (400, 401, 403, 404, 413, 422):
+            with self.subTest(status=status), patch("OmniaRL.reward.asyncio.sleep", new_callable=AsyncMock) as sleep:
+                request = AsyncMock(side_effect=self.http_error(status))
+                with self.assertRaisesRegex(JudgeError, f"non-retryable HTTP {status}") as caught:
+                    await judge_evidence(self.evidence(), request)
+                request.assert_awaited_once()
+                sleep.assert_not_awaited()
+                self.assertEqual(caught.exception.attempt_logs[0]["http_status"], status)
+                self.assertIn("task 0, rollout test", str(caught.exception))
+
+    async def test_transport_attempts_remain_bounded(self):
+        request = AsyncMock(side_effect=self.http_error(504))
+        with patch("OmniaRL.reward.asyncio.sleep", new_callable=AsyncMock) as sleep, \
+                patch("OmniaRL.reward.random.uniform", return_value=1):
+            with self.assertRaisesRegex(JudgeError, "failed after 8 attempts") as caught:
+                await judge_evidence(self.evidence(), request)
+        self.assertEqual(request.await_count, 8)
+        self.assertEqual([call.args[0] for call in sleep.await_args_list], [5, 10, 20, 40, 60, 60, 60])
+        self.assertEqual(len(caught.exception.attempt_logs), 8)
+        self.assertIn("HTTP 504", str(caught.exception))
+
+    async def test_invalid_judgements_have_a_separate_three_response_limit(self):
+        for invalid in ("not JSON", json.dumps({"items": []})):
+            with self.subTest(content=invalid), patch("OmniaRL.reward.asyncio.sleep", new_callable=AsyncMock):
+                bad = {"content": invalid}
+                request = AsyncMock(side_effect=[self.http_error(504), bad, self.http_error(504), bad, bad,
+                                                self.valid_response()])
+                with self.assertRaisesRegex(JudgeError, "invalid judgement limit") as caught:
+                    await judge_evidence(self.evidence(), request)
+                self.assertEqual(request.await_count, 5)
+                self.assertEqual(sum("validation_error" in log for log in caught.exception.attempt_logs), 3)
+
+    async def test_retry_after_seconds_and_http_dates_are_respected(self):
+        import time
+        clock = SimpleNamespace(monotonic=time.monotonic, time=lambda: 0)
+        for header, delay in (("45", 45), ("Thu, 01 Jan 1970 00:00:45 GMT", 45),
+                              ("malformed", 5), ("NaN", 5), ("-1", 5)):
+            with self.subTest(header=header), patch("OmniaRL.reward.time", clock), \
+                    patch("OmniaRL.reward.asyncio.sleep", new_callable=AsyncMock) as sleep, \
+                    patch("OmniaRL.reward.random.uniform", return_value=1):
+                request = AsyncMock(side_effect=[self.http_error(429, {"Retry-After": header}), self.valid_response()])
+                grade = await judge_evidence(self.evidence(), request)
+                self.assertEqual(grade["avg_result"], 1.0)
+                sleep.assert_awaited_once_with(delay)
+
+    async def test_retry_after_cannot_exceed_total_budget(self):
+        request = AsyncMock(side_effect=self.http_error(429, {"Retry-After": "601"}))
+        with patch("OmniaRL.reward.asyncio.sleep", new_callable=AsyncMock) as sleep:
+            with self.assertRaisesRegex(JudgeError, "total timeout"):
+                await judge_evidence(self.evidence(), request)
+        request.assert_awaited_once()
+        sleep.assert_not_awaited()
+
+    async def test_total_budget_includes_requests_and_backoff(self):
+        clock = SimpleNamespace(now=0)
+        async def request(messages):
+            clock.now += 20
+            raise TimeoutError()
+        async def sleep(delay):
+            clock.now += delay
+        with patch("OmniaRL.reward.time", SimpleNamespace(monotonic=lambda: clock.now)), \
+                patch("OmniaRL.reward.asyncio.sleep", side_effect=sleep) as sleeper, \
+                patch("OmniaRL.reward.asyncio.wait_for", wraps=asyncio.wait_for) as wait_for, \
+                patch("OmniaRL.reward.random.uniform", return_value=1):
+            with self.assertRaisesRegex(JudgeError, "total timeout") as caught:
+                await judge_evidence(self.evidence(), request, timeout=120, total_timeout=50)
+        self.assertEqual([call.kwargs["timeout"] for call in wait_for.await_args_list], [50, 25])
+        self.assertEqual(clock.now, 45)
+        sleeper.assert_awaited_once_with(5)
+        self.assertEqual(len(caught.exception.attempt_logs), 2)
+
+    async def test_total_budget_cancels_an_inflight_request(self):
+        cancelled = asyncio.Event()
+        async def request(messages):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+        with self.assertRaisesRegex(JudgeError, "total timeout"):
+            await asyncio.wait_for(judge_evidence(self.evidence(), request, timeout=120, total_timeout=0.02),
+                                   timeout=1)
+        self.assertTrue(cancelled.is_set())
+
+    async def test_cancellation_and_programming_errors_are_not_retried(self):
+        for error in (asyncio.CancelledError(), RuntimeError("offline bug")):
+            with self.subTest(error=type(error).__name__), \
+                    patch("OmniaRL.reward.asyncio.sleep", new_callable=AsyncMock) as sleep:
+                request = AsyncMock(side_effect=error)
+                with self.assertRaises(type(error)):
+                    await judge_evidence(self.evidence(), request)
+                request.assert_awaited_once()
+                sleep.assert_not_awaited()
+
+
+class RewardSerializationTests(unittest.TestCase):
+    def test_dynamic_reward_error_survives_ray_transport_to_a_fresh_process(self):
+        import traceback
+        from ray.exceptions import RayTaskError
+        from verl.trainer.ppo.reward import get_custom_reward_fn
+
+        repo = Path(__file__).resolve().parents[2]
+        config = OmegaConf.create({"custom_reward_function": {
+            "path": str(repo / "OmniaRL/reward.py"), "name": "compute_score"}})
+        with patch.dict(sys.modules):
+            sys.modules.pop("custom_module", None)
+            get_custom_reward_fn(config)
+            try:
+                raise sys.modules["custom_module"].JudgeError("offline HTTP 504", [{"http_status": 504}])
+            except RuntimeError as cause:
+                error = RayTaskError("compute_score", traceback.format_exc(), cause,
+                                     proctitle="offline", pid=1, ip="127.0.0.1")
+            payload = error.to_bytes()
+        script = '''
+import sys
+import ray
+from ray.exceptions import RayError, RayTaskError
+from OmniaRL.runtime import JudgeError
+assert "custom_module" not in sys.modules
+error = RayError.from_bytes(sys.stdin.buffer.read())
+assert isinstance(error, RayTaskError), type(error)
+assert isinstance(error.cause, JudgeError), type(error.cause)
+assert error.cause.attempt_logs == [{"http_status": 504}]
+# The rollout worker wraps the reward worker's error before forwarding it again.
+outer = RayTaskError("rollout", "offline traceback", error.as_instanceof_cause(),
+                     proctitle="offline", pid=2, ip="127.0.0.1")
+decoded = RayError.from_bytes(outer.to_bytes())
+assert isinstance(decoded.cause, JudgeError), type(decoded.cause)
+assert decoded.cause.attempt_logs == [{"http_status": 504}]
+assert "HTTP 504" in str(decoded.cause)
+assert not ray.is_initialized()
+print("OK")
+'''
+        result = subprocess.run([sys.executable, "-B", "-c", script], input=payload, capture_output=True,
+                                cwd=repo, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        self.assertEqual(result.stdout.strip(), b"OK")
 
 
 class RolloutTests(unittest.IsolatedAsyncioTestCase):
@@ -740,6 +924,9 @@ class ConfigTests(unittest.TestCase):
             self.assertTrue(config.actor_rollout_ref.rollout.free_cache_engine)
             self.assertFalse(config.trainer.val_before_train)
             self.assertLess(config.trainer.test_freq, 0)
+            self.assertEqual(config.custom_reward_function.reward_kwargs.attempts, 8)
+            self.assertEqual(config.custom_reward_function.reward_kwargs.timeout, 120)
+            self.assertEqual(config.custom_reward_function.reward_kwargs.total_timeout, 600)
             self.assertEqual(config.omniarl.max_tool_calls, 200)
             self.assertIsNone(config.omniarl.envs_per_worker)
             limits = ("max_new_tokens_per_turn", "max_tool_response_tokens", "max_assistant_turns")
@@ -800,7 +987,7 @@ class ConfigTests(unittest.TestCase):
 
 
 class RewardHookTests(unittest.IsolatedAsyncioTestCase):
-    async def test_actual_reward_loop_uses_structured_evidence_and_writes_audit(self):
+    async def test_actual_reward_loop_uses_structured_evidence_and_writes_success_and_failure_audits(self):
         from tensordict import TensorDict
         from verl import DataProto
         from verl.experimental.reward.reward_loop.naive import NaiveRewardLoopManager
@@ -813,10 +1000,11 @@ class RewardHookTests(unittest.IsolatedAsyncioTestCase):
         for key in ("truncated", "tool_calls", "tool_errors", "assistant_turns", "observation_truncations",
                     "model_tokens", "prompt_tokens", "response_tokens"):
             evidence[key] = 0
-        seen = []
+        seen, clients = [], []
 
         class FakeClient:
             def __init__(self, **kwargs):
+                clients.append(kwargs)
                 self.chat = SimpleNamespace(completions=self)
             async def __aenter__(self):
                 return self
@@ -830,8 +1018,9 @@ class RewardHookTests(unittest.IsolatedAsyncioTestCase):
                                        usage=SimpleNamespace(total_tokens=23))
 
         with tempfile.TemporaryDirectory() as root:
+            budget = 600
             async def reward_fn(**kwargs):
-                return await compute_score(**kwargs, audit_dir=root, attempts=1)
+                return await compute_score(**kwargs, audit_dir=root, total_timeout=budget)
             data = DataProto(batch=TensorDict({"responses": torch.tensor([[1]]),
                                               "attention_mask": torch.tensor([[1, 1]])}, batch_size=1),
                              non_tensor_batch={"data_source": np.array(["omniabench_dag_s"], dtype=object),
@@ -845,11 +1034,35 @@ class RewardHookTests(unittest.IsolatedAsyncioTestCase):
                 result = await manager.run_single(data)
             self.assertEqual(result["reward_score"], 1.0)
             self.assertEqual(result["reward_extra_info"]["full_success"], 1.0)
+            self.assertEqual(clients[0]["max_retries"], 0)
             self.assertEqual(seen[0]["extra_body"], {"thinking": {"type": "disabled"}})
             self.assertEqual(seen[0]["temperature"], 0.0)
             audit = json.loads((Path(root) / "hook-test.json").read_text())
             self.assertEqual(audit["status"], "scored")
             self.assertEqual(audit["grade"]["judge_meta"]["total_tokens"], 23)
+
+            with patch.dict(os.environ, settings), patch("openai.AsyncOpenAI", FakeClient), \
+                    patch.object(FakeClient, "create", side_effect=RewardTests.http_error(401)) as create:
+                with self.assertRaisesRegex(JudgeError, "HTTP 401"):
+                    await manager.run_single(data)
+                create.assert_awaited_once()
+            audit = json.loads((Path(root) / "hook-test.json").read_text())
+            self.assertEqual(audit["status"], "judge_error")
+            self.assertEqual(audit["evidence"], evidence)
+            self.assertEqual(audit["attempt_logs"][0]["http_status"], 401)
+            self.assertIn("HTTP 401", audit["error"])
+            self.assertNotIn("grade", audit)
+
+            async def stalled_request(**kwargs):
+                await asyncio.Event().wait()
+            budget = 0.02
+            with patch.dict(os.environ, settings), patch("openai.AsyncOpenAI", FakeClient), \
+                    patch.object(FakeClient, "create", side_effect=stalled_request):
+                with self.assertRaisesRegex(JudgeError, "total timeout"):
+                    await asyncio.wait_for(manager.run_single(data), timeout=1)
+            audit = json.loads((Path(root) / "hook-test.json").read_text())
+            self.assertEqual(audit["status"], "judge_error")
+            self.assertIn("total timeout", audit["error"])
 
 
 class SGLangBudgetTests(unittest.IsolatedAsyncioTestCase):

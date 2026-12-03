@@ -9,6 +9,14 @@ import sys
 from pathlib import Path
 
 
+class JudgeError(RuntimeError):
+    """Invalid judgement; keep this class importable when Ray transfers errors."""
+
+    def __init__(self, message, attempt_logs=None):
+        super().__init__(message)
+        self.attempt_logs = attempt_logs or []
+
+
 def runtime_path() -> Path:
     default = Path(__file__).resolve().parents[2] / "OmniaBench" / "evaluation"
     evaluation = Path(os.environ.get("OMNIABENCH_EVALUATION_ROOT", str(default))).resolve()
