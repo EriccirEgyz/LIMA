@@ -7,6 +7,7 @@ unset ROCR_VISIBLE_DEVICES HIP_VISIBLE_DEVICES
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LIMA_DIR="$(cd "$PROJECT_DIR/.." && pwd)"
 
+# 目前这样的设置，两卡显存占用会达到110G左右
 ########################### user-adjustable ###########################
 # Set these in your shell or edit them here before training.
 # For example: CUDA_VISIBLE_DEVICES=0,1 MODEL_PATH=/path/to/sft-checkpoint
@@ -54,7 +55,7 @@ judge_concurrency=2 # Per reward worker, not a global limit.
 
 total_epochs="${TOTAL_EPOCHS:-10}"
 total_training_steps="${TOTAL_TRAINING_STEPS:-null}" # null: derive from epochs.
-save_freq="${SAVE_FREQ:-3}"
+save_freq="${SAVE_FREQ:-1}"
 test_freq="${TEST_FREQ:-5}" # Only used when VAL_FILE is provided.
 project_name=OmniaRL
 experiment_name="${EXPERIMENT_NAME:-qwen3_8b_dag_s_grpo}"
