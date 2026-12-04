@@ -46,6 +46,30 @@ def judge_messages(evidence: dict) -> list[dict]:
     )}]
 
 
+def _repair_rubric_fields(obj, rubrics: list[dict]) -> tuple[dict, list[dict]]:
+    """Copy fixed rubric weights and fill omitted scores only from explicit booleans."""
+    items = obj.get("items") if isinstance(obj, dict) else None
+    if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+        return obj, []
+    expected = {str(item["tag"]): item for item in rubrics}
+    tags = [str(item.get("tag") or item.get("id") or "") for item in items]
+    if (len(expected) != len(rubrics) or len(tags) != len(expected)
+            or len(set(tags)) != len(tags) or set(tags) != set(expected)):
+        return obj, []
+    fixed, repairs = [], []
+    for original, tag in zip(items, tags):
+        item = dict(original)
+        points = expected[tag]["points"]
+        if item.get("points") != points or type(item.get("points")) is not type(points):
+            repairs.append({"tag": tag, "field": "points", "before": item.get("points"), "after": points})
+            item["points"] = points
+        if "earned_score" not in item and type(item.get("passed")) is bool:
+            item["earned_score"] = points if item["passed"] else 0
+            repairs.append({"tag": tag, "field": "earned_score", "after": item["earned_score"]})
+        fixed.append(item)
+    return {**obj, "items": fixed}, repairs
+
+
 async def judge_evidence(evidence: dict, request, *, attempts: int = 8, timeout: float = 120,
                          total_timeout: float = 600) -> dict:
     """Bound requests and backoff after acquiring the worker's concurrency slot.
@@ -87,12 +111,16 @@ async def judge_evidence(evidence: dict, request, *, attempts: int = 8, timeout:
             text = response["content"]
             usage_tokens += int(response.get("total_tokens", 0) or 0)
             obj = _extract_json_obj(text)
+            repairs = []
             if obj is None:
                 normalized, error = None, "No JSON judgement"
             else:
+                obj, repairs = _repair_rubric_fields(obj, evidence["rubrics"])
                 normalized, error = _normalize_rubric_eval_obj(obj, evidence["rubrics"])
             logs.append({"attempt": attempt, "content": text, "validation_error": error,
                          "elapsed_seconds": time.monotonic() - request_start})
+            if repairs:
+                logs[-1]["repairs"] = repairs
             if normalized is not None:
                 return {**normalized, "judge_meta": {"parse_success": True, "llm_calls": attempt,
                         "total_tokens": usage_tokens, "elapsed_seconds": time.monotonic() - start,

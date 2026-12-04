@@ -25,7 +25,7 @@ from OmniaRL.agent_loop import DagSAgentLoop, ModelOutputError, parse_reply
 from OmniaRL.dataset import DagSDataset
 from OmniaRL.env import AsyncEnvSession, EnvironmentError
 from OmniaRL.reward import JudgeError, judge_evidence, judge_messages
-from OmniaRL.runtime import json_compatible, write_json
+from OmniaRL.runtime import digest, json_compatible, write_json
 from OmniaRL.tasks import normalize_task, public_prompt
 
 
@@ -469,6 +469,100 @@ class RewardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(grade["avg_result"], 0.6667)
         self.assertEqual(grade["earned_score"], 2)
         self.assertTrue(grade["judge_meta"]["parse_success"])
+
+    async def test_repairs_preserve_judgements_raw_response_and_evidence(self):
+        evidence = self.evidence()
+        original_evidence = deepcopy(evidence)
+        obj = json.loads(self.valid_response()["content"])
+        obj["items"][0]["points"] = 999
+        obj["items"][1].update(points=999, passed=False)
+        del obj["items"][1]["earned_score"]
+        obj["items"].reverse()
+        original_obj = deepcopy(obj)
+        text = json.dumps(obj)
+        request = AsyncMock(return_value={"content": text})
+        with patch("result_evaluator._extract_json_obj", return_value=obj):
+            grade = await judge_evidence(evidence, request, attempts=1)
+        request.assert_awaited_once()
+        self.assertEqual(evidence, original_evidence)
+        self.assertEqual(obj, original_obj)
+        self.assertEqual(grade["avg_result"], 0.6667)
+        self.assertEqual([(item["passed"], item["earned_score"]) for item in grade["items"]], [(True, 2), (False, 0)])
+        log = grade["judge_meta"]["attempt_logs"][0]
+        self.assertEqual(log["content"], text)
+        self.assertCountEqual(log["repairs"], [
+            {"tag": "goal", "field": "points", "before": 999, "after": 2},
+            {"tag": "other", "field": "points", "before": 999, "after": 1},
+            {"tag": "other", "field": "earned_score", "after": 0},
+        ])
+
+    async def test_missing_scores_use_boolean_judgements_and_canonical_points(self):
+        for passed in (True, False):
+            with self.subTest(passed=passed), patch("OmniaRL.reward.asyncio.sleep", new_callable=AsyncMock):
+                obj = json.loads(self.valid_response()["content"])
+                for item in obj["items"]:
+                    item.update(points=999, passed=passed)
+                    del item["earned_score"]
+                request = AsyncMock(side_effect=[{"content": "not JSON"}] * 2 + [{"content": json.dumps(obj)}])
+                grade = await judge_evidence(self.evidence(), request)
+                self.assertEqual(request.await_count, 3)
+                self.assertEqual(grade["avg_result"], 1.0 if passed else 0.0)
+                self.assertEqual(grade["total_score"], 3)
+                self.assertEqual([item["earned_score"] for item in grade["items"]], [2, 1] if passed else [0, 0])
+
+    async def test_missing_scores_are_not_inferred_from_ambiguous_passed(self):
+        for fields in ({}, {"passed": None}, {"passed": "true"}, {"passed": "false"}, {"passed": 0}, {"passed": 1}):
+            with self.subTest(fields=fields):
+                obj = json.loads(self.valid_response()["content"])
+                item = obj["items"][0]
+                del item["earned_score"], item["passed"]
+                item.update(fields)
+                request = AsyncMock(return_value={"content": json.dumps(obj)})
+                with self.assertRaises(JudgeError) as caught:
+                    await judge_evidence(self.evidence(), request, attempts=1)
+                self.assertNotIn("repairs", caught.exception.attempt_logs[0])
+
+    async def test_existing_invalid_scores_are_never_overwritten(self):
+        for passed, earned in ((True, 0), (False, 2), (True, 1), (False, 1), (True, None), (False, None)):
+            with self.subTest(passed=passed, earned=earned):
+                obj = json.loads(self.valid_response()["content"])
+                obj["items"][0].update(points=999, passed=passed, earned_score=earned)
+                request = AsyncMock(return_value={"content": json.dumps(obj)})
+                with self.assertRaisesRegex(JudgeError, "earned_score") as caught:
+                    await judge_evidence(self.evidence(), request, attempts=1)
+                self.assertEqual(caught.exception.attempt_logs[0]["repairs"], [
+                    {"tag": "goal", "field": "points", "before": 999, "after": 2}])
+
+    async def test_repairs_do_not_hide_missing_duplicate_or_unknown_items(self):
+        items = json.loads(self.valid_response()["content"])["items"]
+        for item in items:
+            item["points"] = 999
+        cases = [items[:1], [items[0], items[0]], [*items, items[0]],
+                 [items[0], {**items[1], "tag": "unknown"}], [items[0], None]]
+        for malformed in cases:
+            with self.subTest(items=malformed):
+                request = AsyncMock(return_value={"content": json.dumps({"items": malformed})})
+                with self.assertRaises(JudgeError) as caught:
+                    await judge_evidence(self.evidence(), request, attempts=1)
+                self.assertNotIn("repairs", caught.exception.attempt_logs[0])
+
+    async def test_invalid_and_transport_retries_keep_original_prompt(self):
+        conflicting = json.loads(self.valid_response()["content"])
+        conflicting["items"][0]["earned_score"] = 0
+        request = AsyncMock(side_effect=[{"content": json.dumps({"items": []})}, self.http_error(504),
+                                        {"content": json.dumps(conflicting)}, self.valid_response()])
+        evidence = self.evidence()
+        with patch("OmniaRL.reward.asyncio.sleep", new_callable=AsyncMock):
+            grade = await judge_evidence(evidence, request)
+        prompts = [call.args[0] for call in request.await_args_list]
+        expected_prompt = judge_messages(evidence)
+        self.assertTrue(all(prompt == expected_prompt for prompt in prompts))
+        logs = grade["judge_meta"]["attempt_logs"]
+        self.assertEqual(logs[0]["validation_error"], "items length mismatch")
+        self.assertEqual(logs[1]["http_status"], 504)
+        self.assertEqual(logs[2]["validation_error"], "passed=true but earned_score=0 for goal")
+        self.assertEqual(grade["judge_meta"]["prompt_sha256"], digest(expected_prompt))
+        self.assertEqual(grade["judge_meta"]["llm_calls"], 4)
 
     async def test_invalid_judgement_is_not_zero_reward(self):
         async def request(messages):
@@ -1013,6 +1107,8 @@ class RewardHookTests(unittest.IsolatedAsyncioTestCase):
             async def create(self, **kwargs):
                 seen.append(kwargs)
                 items = [{**r, "passed": True, "earned_score": r["points"]} for r in task["rubrics"]]
+                items[0]["points"] = 999
+                del items[0]["earned_score"]
                 content = json.dumps({"items": items, "earned_score": 3, "total_score": 3, "avg_result": 1})
                 return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))],
                                        usage=SimpleNamespace(total_tokens=23))
@@ -1040,6 +1136,13 @@ class RewardHookTests(unittest.IsolatedAsyncioTestCase):
             audit = json.loads((Path(root) / "hook-test.json").read_text())
             self.assertEqual(audit["status"], "scored")
             self.assertEqual(audit["grade"]["judge_meta"]["total_tokens"], 23)
+            attempt = audit["grade"]["judge_meta"]["attempt_logs"][0]
+            self.assertNotIn("earned_score", json.loads(attempt["content"])["items"][0])
+            self.assertEqual(attempt["repairs"], [
+                {"tag": "goal", "field": "points", "before": 999, "after": 2},
+                {"tag": "goal", "field": "earned_score", "after": 2},
+            ])
+            self.assertEqual(audit["grade"]["items"][0]["earned_score"], 2)
 
             with patch.dict(os.environ, settings), patch("openai.AsyncOpenAI", FakeClient), \
                     patch.object(FakeClient, "create", side_effect=RewardTests.http_error(401)) as create:
