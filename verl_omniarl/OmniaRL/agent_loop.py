@@ -113,18 +113,23 @@ class DagSAgentLoop(AgentLoopBase):
         max_response = int(rollout.response_length)
         max_context = int(rollout.prompt_length) + max_response
         rollout_id = uuid4().hex
-        tool_count = tool_errors = assistant_turns = observation_truncations = 0
+        env_steps = tool_count = tool_errors = assistant_turns = observation_truncations = 0
         reason, truncated = "MAX_RESPONSE_TOKENS", True
         metrics = {"generate_sequences": 0.0, "tool_calls": 0.0}
-        max_calls = int(cfg.max_tool_calls)
-        if max_calls < 1:
-            raise ValueError("omniarl.max_tool_calls must be positive")
+        if "max_tool_calls" in cfg:
+            raise ValueError("omniarl.max_tool_calls has been replaced by omniarl.max_env_steps")
+        max_env_steps = cfg.get("max_env_steps")
+        if isinstance(max_env_steps, bool) or not isinstance(max_env_steps, int) or max_env_steps < 1:
+            raise ValueError("omniarl.max_env_steps must be a positive integer")
         max_tool_errors = _optional_positive_limit(cfg, "max_tool_errors")
         max_turns = _optional_positive_limit(cfg, "max_assistant_turns")
         max_turn_tokens = _optional_positive_limit(cfg, "max_new_tokens_per_turn")
         max_observation_tokens = _optional_positive_limit(cfg, "max_tool_response_tokens")
         async with AsyncEnvSession(task, str(cfg.runtime_root), int(cfg.env_seed), float(cfg.tool_timeout_seconds)) as env:
             while max_turns is None or assistant_turns < max_turns:
+                if env_steps >= max_env_steps:
+                    reason = "MAX_ENV_STEPS"
+                    break
                 remaining = min(max_response - len(response_ids), max_context - len(context_ids) - 1)
                 if remaining <= 0:
                     reason = "MAX_RESPONSE_TOKENS"
@@ -168,17 +173,20 @@ class DagSAgentLoop(AgentLoopBase):
                     ]
                 messages.append(assistant)
                 if not calls:
-                    await env.request("finish", content=content)
-                    reason, truncated = "USER_STOP", False
+                    result = await env.request("finish", content=content)
+                    env_steps = result["env_steps"]
+                    reason = result["info"].get("termination_reason") or "USER_STOP"
+                    truncated = bool(result["truncated"])
                     break
                 observations = []
                 stop = False
                 for index, call in enumerate(calls):
-                    if tool_count >= max_calls:
-                        reason, stop = "MAX_TOOL_CALLS", True
+                    if env_steps >= max_env_steps:
+                        reason, stop = "MAX_ENV_STEPS", True
                         break
                     start = time.monotonic()
                     result = await env.request("step", **call)
+                    env_steps = result["env_steps"]
                     metrics["tool_calls"] += time.monotonic() - start
                     tool_count += 1
                     info = result["info"]
@@ -203,9 +211,9 @@ class DagSAgentLoop(AgentLoopBase):
                         reason = result["info"].get("termination_reason") or "ENV_TERMINATED"
                         truncated, stop = bool(result["truncated"]), True
                         break
-                if stop or tool_count >= max_calls:
+                if stop or env_steps >= max_env_steps:
                     if not stop:
-                        reason = "MAX_TOOL_CALLS"
+                        reason = "MAX_ENV_STEPS"
                     break
                 if max_turns is not None and assistant_turns >= max_turns:
                     reason = "MAX_ASSISTANT_TURNS"

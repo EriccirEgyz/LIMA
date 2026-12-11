@@ -25,7 +25,7 @@ from OmniaRL.agent_loop import DagSAgentLoop, ModelOutputError, parse_reply
 from OmniaRL.dataset import DagSDataset
 from OmniaRL.env import AsyncEnvSession, EnvironmentError
 from OmniaRL.reward import JudgeError, judge_evidence, judge_messages
-from OmniaRL.runtime import digest, json_compatible, write_json
+from OmniaRL.runtime import digest, json_compatible, load_runtime, write_json
 from OmniaRL.tasks import normalize_task, public_prompt
 
 
@@ -82,7 +82,7 @@ def configuration(runtime_root):
         "actor_rollout_ref": {"rollout": {"prompt_length": 4096, "response_length": 1024}},
         "reward_model": {"enable": False, "enable_resource_pool": False},
         "omniarl": {"envs_per_worker": None, "runtime_root": runtime_root, "env_seed": 42,
-                    "tool_timeout_seconds": 15, "max_assistant_turns": None, "max_tool_calls": 10,
+                    "tool_timeout_seconds": 15, "max_assistant_turns": None, "max_env_steps": 10,
                     "max_tool_errors": 20,
                     "max_new_tokens_per_turn": None, "max_tool_response_tokens": None},
     })
@@ -340,6 +340,9 @@ class EnvironmentTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(state["final_state"]["order"], ["create", "update"])
                 self.assertEqual(other["final_state"]["events"], {})
                 self.assertEqual(state["init_state"]["events"], {})
+                self.assertEqual(state["env_steps"], 2)
+                self.assertEqual(other["env_steps"], 0)
+                self.assertEqual((await first.request("snapshot"))["env_steps"], 2)
             self.assertEqual(list(Path(root).iterdir()), [])
 
     async def test_tool_error_is_a_model_observation(self):
@@ -348,10 +351,17 @@ class EnvironmentTests(unittest.IsolatedAsyncioTestCase):
                 result = await env.request("step", **UPDATE)
                 self.assertTrue(result["info"]["tool_exception"])
                 self.assertFalse(result["terminated"])
+                self.assertEqual(result["env_steps"], 1)
                 unknown = await env.request("step", name="nonexistent", arguments={})
                 self.assertEqual(unknown["info"]["error_type"], "invalid_action")
-                await env.request("step", **CREATE)
+                self.assertEqual(unknown["env_steps"], 2)
+                created = await env.request("step", **CREATE)
+                self.assertEqual(created["env_steps"], 3)
                 self.assertEqual((await env.request("snapshot"))["final_state"]["events"], {"e": "initial"})
+                finished = await env.request("finish", content="Task Completed")
+                self.assertTrue(finished["terminated"])
+                self.assertEqual(finished["env_steps"], 4)
+                self.assertEqual((await env.request("snapshot"))["env_steps"], 4)
 
     async def test_tool_timeout_fails_and_cleans_workspace(self):
         with tempfile.TemporaryDirectory() as root:
@@ -379,6 +389,31 @@ class EnvironmentTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(a["observation"]["content"], "changed")
                 self.assertEqual(b["observation"]["content"], "original")
                 self.assertEqual((source / "seed.txt").read_text(), "original")
+
+
+class NativeStepBudgetTests(unittest.TestCase):
+    def test_native_fc_counts_each_call_and_stops_at_the_step_budget(self):
+        load_runtime()
+        from agent.task_solve_agent import TaskSolveAgent
+
+        class RecordingEnv:
+            def __init__(self):
+                self.calls = []
+            def step(self, action):
+                self.calls.append(deepcopy(action))
+                return {"type": "tool", "content": "ok"}, 0.0, False, False, {"action": action}
+
+        calls = [{"id": str(i), "type": "function", "function": call}
+                 for i, call in enumerate((CREATE, UPDATE, CREATE))]
+        for initial, expected_calls in ((0, 3), (199, 1), (200, 0)):
+            with self.subTest(initial=initial):
+                env = RecordingEnv()
+                agent = TaskSolveAgent(env_name="offline-test", env=env, model="unused", provider="openai",
+                                       temperature=0, infer_mode="fc", max_steps=200, enable_thinking=False)
+                agent.step_count = initial
+                agent._execute_fc_tool_calls({"tool_calls": calls}, max_steps=200)
+                self.assertEqual(agent.step_count, initial + expected_calls)
+                self.assertEqual([entry["tool_calls"][0] for entry in env.calls], calls[:expected_calls])
 
 
 class RealSnapshotTests(unittest.IsolatedAsyncioTestCase):
@@ -813,6 +848,9 @@ class RolloutTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(evidence["final_state"]["events"], {"e": "updated"})
         self.assertEqual(evidence["termination_reason"], "USER_STOP")
         self.assertFalse(evidence["truncated"])
+        self.assertEqual(evidence["env_steps"], 3)
+        self.assertEqual(evidence["tool_calls"], 2)
+        self.assertEqual(evidence["assistant_turns"], 3)
         kept = [token for token, mask in zip(output.response_ids, output.response_mask, strict=True) if mask]
         self.assertEqual(kept, sum(server.generated, []))
         self.assertIn(0, output.response_mask)
@@ -821,20 +859,71 @@ class RolloutTests(unittest.IsolatedAsyncioTestCase):
         for token, mask in zip(output.response_logprobs, output.response_mask, strict=True):
             self.assertEqual(token, -0.25 if mask else 0.0)
 
-    async def test_multiple_calls_execute_in_model_order(self):
+    async def test_multiple_calls_and_final_text_complete_on_the_last_allowed_step(self):
         with tempfile.TemporaryDirectory() as root:
-            output, _ = await self.run_loop([response(CREATE, UPDATE), response(final="Task Completed")], root)
-        self.assertEqual(output.extra_fields["omni_evidence"]["final_state"]["order"], ["create", "update"])
+            output, _ = await self.run_loop([response(CREATE, UPDATE), response(final="Task Completed")], root,
+                                           lambda cfg: setattr(cfg.omniarl, "max_env_steps", 3))
+        evidence = output.extra_fields["omni_evidence"]
+        self.assertEqual(evidence["final_state"]["order"], ["create", "update"])
+        self.assertEqual(evidence["env_steps"], 3)
+        self.assertEqual(evidence["tool_calls"], 2)
+        self.assertEqual(evidence["assistant_turns"], 2)
+        self.assertEqual(evidence["termination_reason"], "USER_STOP")
+        self.assertFalse(evidence["truncated"])
 
-    async def test_call_budget_keeps_partial_progress(self):
+    async def test_text_only_completion_consumes_one_environment_step(self):
+        with tempfile.TemporaryDirectory() as root:
+            output, _ = await self.run_loop([response(final="Task Completed")], root,
+                                           lambda cfg: setattr(cfg.omniarl, "max_env_steps", 1))
+        evidence = output.extra_fields["omni_evidence"]
+        self.assertEqual(evidence["env_steps"], 1)
+        self.assertEqual(evidence["tool_calls"], 0)
+        self.assertEqual(evidence["termination_reason"], "USER_STOP")
+        self.assertFalse(evidence["truncated"])
+
+    async def test_environment_step_budget_keeps_partial_progress(self):
         with tempfile.TemporaryDirectory() as root:
             output, _ = await self.run_loop([response(CREATE, UPDATE)], root,
-                                           lambda cfg: setattr(cfg.omniarl, "max_tool_calls", 1))
+                                           lambda cfg: setattr(cfg.omniarl, "max_env_steps", 1))
         evidence = output.extra_fields["omni_evidence"]
         self.assertEqual(evidence["final_state"]["events"], {"e": "initial"})
         self.assertEqual(evidence["tool_calls"], 1)
-        self.assertEqual(evidence["termination_reason"], "MAX_TOOL_CALLS")
+        self.assertEqual(evidence["env_steps"], 1)
+        self.assertEqual(evidence["termination_reason"], "MAX_ENV_STEPS")
         self.assertTrue(evidence["truncated"])
+
+    async def test_exhausted_step_budget_does_not_generate_a_final_reply(self):
+        with tempfile.TemporaryDirectory() as root:
+            output, server = await self.run_loop([response(CREATE, UPDATE), response(final="Must not be generated")],
+                root, lambda cfg: setattr(cfg.omniarl, "max_env_steps", 2))
+        evidence = output.extra_fields["omni_evidence"]
+        self.assertEqual(evidence["env_steps"], 2)
+        self.assertEqual(evidence["final_state"]["events"], {"e": "updated"})
+        self.assertEqual(evidence["termination_reason"], "MAX_ENV_STEPS")
+        self.assertTrue(evidence["truncated"])
+        self.assertEqual(len(server.prompts), 1)
+
+    async def test_two_hundredth_step_stops_mid_batch_without_dropping_sampled_tokens(self):
+        query = {"name": "list_events", "arguments": {}}
+
+        def configure(cfg):
+            cfg.omniarl.max_env_steps = 200
+            cfg.actor_rollout_ref.rollout.response_length = 32768
+
+        with tempfile.TemporaryDirectory() as root:
+            output, server = await self.run_loop([
+                response(*([query] * 199)), response(CREATE, UPDATE, query), response(final="Must not be generated")],
+                root, configure)
+        evidence = output.extra_fields["omni_evidence"]
+        self.assertEqual(evidence["env_steps"], 200)
+        self.assertEqual(evidence["tool_calls"], 200)
+        self.assertEqual(evidence["tool_errors"], 0)
+        self.assertEqual(evidence["final_state"]["events"], {"e": "initial"})
+        self.assertEqual(evidence["termination_reason"], "MAX_ENV_STEPS")
+        self.assertTrue(evidence["truncated"])
+        self.assertEqual(len(server.prompts), 2)
+        sampled = [token for token, mask in zip(output.response_ids, output.response_mask, strict=True) if mask]
+        self.assertEqual(sampled, sum(server.generated, []))
 
     async def test_twentieth_tool_error_stops_mid_batch_and_keeps_partial_progress(self):
         invalid = {"name": "unavailable_tool", "arguments": {}}
@@ -842,7 +931,7 @@ class RolloutTests(unittest.IsolatedAsyncioTestCase):
         missing_argument = {"name": "create_event", "arguments": {"event_id": "never_created"}}
 
         def configure(cfg):
-            cfg.omniarl.max_tool_calls = 200
+            cfg.omniarl.max_env_steps = 200
             cfg.actor_rollout_ref.rollout.response_length = 32768
 
         replies = [response(*([invalid] * 9)), response(CREATE), response(*([failing] * 10)),
@@ -853,6 +942,7 @@ class RolloutTests(unittest.IsolatedAsyncioTestCase):
         evidence = output.extra_fields["omni_evidence"]
         self.assertEqual(evidence["tool_errors"], 20)
         self.assertEqual(evidence["tool_calls"], 21)
+        self.assertEqual(evidence["env_steps"], 21)
         self.assertEqual(evidence["assistant_turns"], 4)
         self.assertEqual(evidence["termination_reason"], "MAX_TOOL_ERRORS")
         self.assertTrue(evidence["truncated"])
@@ -879,7 +969,7 @@ class RolloutTests(unittest.IsolatedAsyncioTestCase):
         invalid = {"name": "unavailable_tool", "arguments": {}}
 
         def configure(cfg):
-            cfg.omniarl.max_tool_calls = 200
+            cfg.omniarl.max_env_steps = 200
             cfg.omniarl.max_tool_errors = None
             cfg.actor_rollout_ref.rollout.response_length = 8192
 
@@ -889,6 +979,7 @@ class RolloutTests(unittest.IsolatedAsyncioTestCase):
         evidence = output.extra_fields["omni_evidence"]
         self.assertEqual(evidence["tool_errors"], 21)
         self.assertEqual(evidence["tool_calls"], 23)
+        self.assertEqual(evidence["env_steps"], 24)
         self.assertEqual(evidence["final_state"]["events"], {"e": "updated"})
         self.assertEqual(evidence["termination_reason"], "USER_STOP")
         self.assertFalse(evidence["truncated"])
@@ -904,6 +995,7 @@ class RolloutTests(unittest.IsolatedAsyncioTestCase):
                 output = await loop.run({"logprobs": True}, omni_task=normalize_task(make_task()), uid="same-task")
                 evidence = output.extra_fields["omni_evidence"]
                 self.assertEqual(evidence["tool_errors"], 1)
+                self.assertEqual(evidence["env_steps"], 2)
                 self.assertEqual(evidence["termination_reason"], "USER_STOP")
 
     async def test_business_failures_repeats_and_dropped_arguments_do_not_count(self):
@@ -925,6 +1017,7 @@ class RolloutTests(unittest.IsolatedAsyncioTestCase):
         evidence = output.extra_fields["omni_evidence"]
         self.assertEqual(evidence["tool_errors"], 0)
         self.assertEqual(evidence["tool_calls"], 4)
+        self.assertEqual(evidence["env_steps"], 5)
         self.assertEqual(evidence["final_state"]["order"], ["create", "create"])
         self.assertEqual(evidence["termination_reason"], "USER_STOP")
         self.assertIn("business failure", self.tokenizer.decode(server.prompts[1]))
@@ -1063,12 +1156,34 @@ class RolloutTests(unittest.IsolatedAsyncioTestCase):
                                 lambda cfg: setattr(cfg.omniarl, name, value))
                         env.assert_not_called()
 
+    async def test_environment_step_budget_requires_a_positive_integer_before_environment_start(self):
+        with tempfile.TemporaryDirectory() as root:
+            for value in (None, 0, -1, 1.5, True, "200"):
+                with self.subTest(value=value), patch("OmniaRL.agent_loop.AsyncEnvSession") as env:
+                    with self.assertRaisesRegex(ValueError, "max_env_steps must be a positive integer"):
+                        await self.run_loop([response(final="Task Completed")], root,
+                                           lambda cfg: setattr(cfg.omniarl, "max_env_steps", value))
+                    env.assert_not_called()
+            with patch("OmniaRL.agent_loop.AsyncEnvSession") as env:
+                with self.assertRaisesRegex(ValueError, "max_env_steps must be a positive integer"):
+                    await self.run_loop([response(final="Task Completed")], root,
+                                       lambda cfg: cfg.omniarl.pop("max_env_steps"))
+                env.assert_not_called()
+
+    async def test_legacy_tool_budget_requires_explicit_configuration_migration(self):
+        with tempfile.TemporaryDirectory() as root, patch("OmniaRL.agent_loop.AsyncEnvSession") as env:
+            with self.assertRaisesRegex(ValueError, "max_tool_calls has been replaced by omniarl.max_env_steps"):
+                await self.run_loop([response(final="Task Completed")], root,
+                                   lambda cfg: setattr(cfg.omniarl, "max_tool_calls", 200))
+            env.assert_not_called()
+
     async def test_malformed_tool_output_is_model_error(self):
         with tempfile.TemporaryDirectory() as root:
             output, server = await self.run_loop([
                 "<think>x</think><tool_call>{bad}</tool_call><|im_end|>", response(CREATE)], root)
         self.assertEqual(output.extra_fields["omni_evidence"]["termination_reason"], "MODEL_OUTPUT_ERROR")
         self.assertEqual(output.extra_fields["omni_evidence"]["tool_calls"], 0)
+        self.assertEqual(output.extra_fields["omni_evidence"]["env_steps"], 0)
         self.assertEqual(output.extra_fields["omni_evidence"]["tool_errors"], 0)
         self.assertEqual(len(server.prompts), 1)
 
@@ -1107,9 +1222,11 @@ class RolloutTests(unittest.IsolatedAsyncioTestCase):
             worker.tokenizer, worker.processor = self.tokenizer, None
             worker.reward_router_address = None
             worker.reward_manager_worker = SimpleNamespace(compute_score=RemoteReward())
-            for replies in ([response(CREATE, UPDATE), response(final="Task Completed")],
-                            [response(final="Task Completed")],
-                            [response(CREATE, UPDATE, {"name": "unavailable_tool", "arguments": {}})]):
+            for step_budget, replies in ((10, [response(CREATE, UPDATE), response(final="Task Completed")]),
+                                        (10, [response(final="Task Completed")]),
+                                        (10, [response(CREATE, UPDATE, {"name": "unavailable_tool", "arguments": {}})]),
+                                        (2, [response(CREATE, UPDATE)])):
+                worker.config.omniarl.max_env_steps = step_budget
                 worker.server_manager = FakeServer(self.tokenizer, replies)
                 outputs.append(await worker._run_agent_loop(
                     {"logprobs": True}, {"step": 0, "sample_index": 0, "rollout_n": 2, "validate": False},
@@ -1118,14 +1235,15 @@ class RolloutTests(unittest.IsolatedAsyncioTestCase):
                 ))
             batch = worker._postprocess(outputs)
         scores = NaiveRewardManager(self.tokenizer, 0)(batch)
-        self.assertEqual(scores.sum(-1).tolist(), [1.0, 0.0, 1.0])
+        self.assertEqual(scores.sum(-1).tolist(), [1.0, 0.0, 1.0, 1.0])
         self.assertEqual(batch.non_tensor_batch["termination_reason"].tolist(),
-                         ["USER_STOP", "USER_STOP", "MAX_TOOL_ERRORS"])
-        advantages, _ = compute_grpo_outcome_advantage(scores, batch.batch["response_mask"], np.array(["g", "g", "g"]))
+                         ["USER_STOP", "USER_STOP", "MAX_TOOL_ERRORS", "MAX_ENV_STEPS"])
+        advantages, _ = compute_grpo_outcome_advantage(scores, batch.batch["response_mask"], np.array(["g"] * 4))
         mask = batch.batch["response_mask"].bool()
         self.assertTrue(torch.all(advantages[0][mask[0]] > 0))
         self.assertTrue(torch.all(advantages[1][mask[1]] < 0))
         self.assertTrue(torch.all(advantages[2][mask[2]] > 0))
+        self.assertTrue(torch.all(advantages[3][mask[3]] > 0))
         self.assertTrue(torch.all(advantages[~mask] == 0))
 
 
@@ -1170,17 +1288,19 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(config.custom_reward_function.reward_kwargs.attempts, 16)
             self.assertEqual(config.custom_reward_function.reward_kwargs.timeout, 120)
             self.assertEqual(config.custom_reward_function.reward_kwargs.total_timeout, 1200)
-            self.assertEqual(config.omniarl.max_tool_calls, 200)
+            self.assertEqual(config.omniarl.max_env_steps, 200)
+            self.assertNotIn("max_tool_calls", config.omniarl)
             self.assertEqual(config.omniarl.max_tool_errors, 20)
             self.assertIsNone(config.omniarl.envs_per_worker)
             limits = ("max_new_tokens_per_turn", "max_tool_response_tokens", "max_assistant_turns")
             for name in limits:
                 self.assertIsNone(config.omniarl[name])
             explicit = compose(config_name="dag_s_grpo", overrides=[
-                "omniarl.envs_per_worker=2",
+                "omniarl.envs_per_worker=2", "omniarl.max_env_steps=3",
                 "omniarl.max_new_tokens_per_turn=10000", "omniarl.max_tool_response_tokens=4096",
                 "omniarl.max_assistant_turns=100"])
             self.assertEqual(explicit.omniarl.envs_per_worker, 2)
+            self.assertEqual(explicit.omniarl.max_env_steps, 3)
             self.assertEqual([explicit.omniarl[name] for name in limits], [10000, 4096, 100])
             disabled = compose(config_name="dag_s_grpo", overrides=["omniarl.max_tool_errors=null"])
             self.assertIsNone(disabled.omniarl.max_tool_errors)
@@ -1246,7 +1366,7 @@ class RewardHookTests(unittest.IsolatedAsyncioTestCase):
         for key in ("truncated", "tool_calls", "tool_errors", "assistant_turns", "observation_truncations",
                     "model_tokens", "prompt_tokens", "response_tokens"):
             evidence[key] = 0
-        evidence.update(truncated=True, tool_calls=22, tool_errors=20,
+        evidence.update(truncated=True, tool_calls=22, tool_errors=20, env_steps=22,
                         final_state={"events": {"e": "updated"}})
         seen, clients = [], []
 
@@ -1289,6 +1409,7 @@ class RewardHookTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["reward_score"], 1.0)
             self.assertEqual(result["reward_extra_info"]["full_success"], 1.0)
             self.assertEqual(result["reward_extra_info"]["tool_errors"], 20)
+            self.assertEqual(result["reward_extra_info"]["env_steps"], 22)
             self.assertEqual(result["reward_extra_info"]["truncated"], 1.0)
             self.assertEqual(clients[0]["max_retries"], 0)
             self.assertEqual(seen[0]["extra_body"], {"thinking": {"type": "disabled"}})
@@ -1304,6 +1425,14 @@ class RewardHookTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("earned_score", json.loads(attempts[1]["content"])["items"][0])
             self.assertTrue(all("repairs" not in attempt for attempt in attempts))
             self.assertEqual(audit["grade"]["items"][0]["earned_score"], 2)
+
+            legacy_evidence = deepcopy(evidence)
+            del legacy_evidence["env_steps"]
+            with patch.dict(os.environ, settings), patch("openai.AsyncOpenAI", FakeClient):
+                legacy = await compute_score("omniabench_dag_s", "ignored", "rubric",
+                                             {"omni_evidence": legacy_evidence}, attempts=1)
+            self.assertEqual(legacy["score"], 1.0)
+            self.assertNotIn("env_steps", legacy)
 
             with patch.dict(os.environ, settings), patch("openai.AsyncOpenAI", FakeClient), \
                     patch.object(FakeClient, "create", side_effect=RewardTests.http_error(401)) as create:

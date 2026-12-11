@@ -129,7 +129,8 @@ omniarl:
   envs_per_worker: null
   env_seed: 42
   tool_timeout_seconds: 60
-  max_tool_calls: 200
+  # Shared budget for tool calls (including failures) and text actions sent to the environment.
+  max_env_steps: 200
   # Cumulative execution failures per episode; successes do not reset this count.
   # Null disables this limit. Format errors still end the episode immediately.
   max_tool_errors: 20

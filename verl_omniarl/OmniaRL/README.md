@@ -114,10 +114,22 @@ bash OmniaRL/run_dag_s.sh
 默认是 4 个任务 × 每题 8 条采样、2 次训练更新、学习率 `1e-6`、KL 系数 `0.001`。
 这是小规模验收配置，尚未针对本机 GPU 和长轨迹做显存/吞吐调优。
 上下文预算为 16,384 prompt + 24,576 response = 40,960，response 包含工具观察；
-每题最多 200 次工具调用、累计 20 次工具执行错误。默认不再单独限制单次生成长度、单条工具返回长度或
+每题最多 200 个环境步骤、累计 20 次工具执行错误。默认不再单独限制单次生成长度、单条工具返回长度或
 assistant 轮数；每次生成最多使用剩余总 token 预算，工具返回完整保留。
 如果完整工具观察无法在总 response 预算内放入并继续生成，任务以
 `MAX_RESPONSE_TOKENS` 结束，按已执行动作的实际状态评分，不向模型注入部分观察。
+
+`omniarl.max_env_steps=200` 与 OmniaBench 原生 FC 的步骤预算一致：每个完成的工具调用
+（包括未知工具、执行异常）计 1 步，提交给环境的文本动作（当前 DAG-S 的最终回复）也计 1 步。
+同一条模型回复包含 N 个工具调用时逐个执行、逐个计步；例如已执行 199 步后收到 3 个调用，
+只执行第 1 个。初始化、读取快照和清理不计步。达到上限且环境尚未结束时，以
+`MAX_ENV_STEPS` 截断，仍按已有状态正常评分；最后一个允许的步骤若使环境正常结束，保留正常结束状态。
+轨迹审计与 reward 指标新增 `env_steps`；`tool_calls` 仍单独统计工具调用次数，
+`assistant_turns` 和 `num_turns` 不是此预算的计数单位。格式错误仍在提交环境前直接结束轨迹，不增加环境步骤。
+本次仅对齐环境步骤预算，尚未引入多轮用户模拟。
+
+旧参数 `omniarl.max_tool_calls` 已替换为 `omniarl.max_env_steps`；自定义启动命令或配置需要同步改名。
+新参数必须是正整数，不接受 `null`；旧参数会报错，避免误以为仍按工具调用计数。
 
 `omniarl.max_new_tokens_per_turn`、`omniarl.max_tool_response_tokens` 和
 `omniarl.max_assistant_turns` 默认均为 `null`，也可显式设置正整数启用额外限制；
@@ -127,7 +139,7 @@ assistant 轮数；每次生成最多使用剩余总 token 预算，工具返回
 显式单轮限制耗尽且模型未输出 EOS 时，整条任务以 `MAX_TURN_TOKENS` 结束；
 显式工具返回限制只保留前指定数量的内容 tokens，并附截断提示。
 `omniarl.max_tool_errors` 默认为 `20`，可设正整数调整；设为 `null` 关闭工具错误次数上限。
-这不关闭格式检查、200 次工具调用上限或总 token 预算。非法值同样在环境启动前报错。
+这不关闭格式检查、200 个环境步骤上限或总 token 预算。非法值同样在环境启动前报错。
 
 通过命令行覆盖配置，例如 `data.train_batch_size=8 actor_rollout_ref.actor.ppo_mini_batch_size=8`。
 增加 `trainer.total_training_steps` 时需保证 `trainer.total_epochs` 足够提供相应批次。
@@ -154,7 +166,7 @@ python -B -m OmniaRL.summarize /path/to/run/trajectories --group-size 8
 并明确关闭验证。若开启验证，需要另行提供经 SFT 历史和任务/环境来源审查的独立数据。
 使用 route4 训练后的 route4 分数只能作为训练内诊断，不作为未见任务泛化成绩。
 
-## 工具错误上限与已有 checkpoint
+## 环境步骤、工具错误上限与已有 checkpoint
 
 工具错误上限现已集成到本工作区。Qwen3-8B 脚本默认使用
 `qwen3_8b_dag_s_grpo_toolerr20`，checkpoint 写入
@@ -164,7 +176,8 @@ python -B -m OmniaRL.summarize /path/to/run/trajectories --group-size 8
 如需从旧 checkpoint 接着训练，可在启动命令末尾追加
 `trainer.resume_mode=resume_path trainer.resume_from_path=/absolute/path/to/global_step_N`
 和 `trainer.del_local_ckpt_after_load=false`，并保留新版独立输出目录。
-恢复后的 rollout 使用当前配置，默认启用 20 次错误上限；若要沿用此前不设工具错误上限的规则，
+checkpoint 格式不变，恢复后的新 rollout 使用当前配置，默认启用 200 个环境步骤和 20 次错误上限；
+若要沿用此前不设工具错误上限的规则，
 显式追加 `omniarl.max_tool_errors=null`。需要沿用旧实验输出目录时，可用 `EXPERIMENT_NAME` 指定旧名。
 
 此前独立工作区 `LIMA_tool_error_limit` 仍保留，其中 `verl_omniarl/OmniaRL/` 下的
@@ -181,7 +194,7 @@ python -B -m OmniaRL.summarize /path/to/run/trajectories --group-size 8
 | 任务 batch / PPO mini-batch / 每题采样数 | `32` / `8` / `8` |
 | 训练采样温度 / rollout TP | `0.7` / `1` |
 | prompt / 总 response 预算 | `16384` / `24576` |
-| 工具调用上限 | `200` |
+| 环境步骤上限 | `200`；每个工具调用或提交给环境的文本动作各计 1 步 |
 | 累计工具执行错误上限 | `20`；成功不清零，第 20 次结束当前轨迹 |
 | 单轮生成 / 单条工具返回 / assistant 轮数额外上限 | 均为 `null`，默认关闭 |
 | AgentLoop worker 数 / 每 worker 的 episode 并发上限 | `8` / `null`，默认不额外限流 |

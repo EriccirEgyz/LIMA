@@ -180,4 +180,7 @@ async def compute_score(data_source, solution_str, ground_truth, extra_info, *, 
     for key in ("truncated", "tool_calls", "tool_errors", "assistant_turns", "observation_truncations",
                 "model_tokens", "prompt_tokens", "response_tokens"):
         metrics[key] = float(evidence[key])
+    # Older audit records did not contain this counter; keep them usable without inventing a value.
+    if "env_steps" in evidence:
+        metrics["env_steps"] = float(evidence["env_steps"])
     return metrics

@@ -34,7 +34,7 @@ kl_loss_coef=0.001
 max_prompt_length=16384 # 实测DAG-S的200题最长为9551 tokens，198/200题不超过8192
 max_response_length=24576 # 40960-16384 (这里可以考虑下32768-16384)
 # Includes all model turns and tool observations.
-max_tool_calls=200 # 这个设置源自omniabench，它的DAG-S默认最多执行200个环境步骤，然后每步在prompt上要求最多进行一次工具调用
+max_env_steps=200 # Match OmniaBench: each tool call or text action sent to the environment counts once.
 max_tool_errors=20 # Cumulative per episode; null disables only this error cap.
 # Per-turn generation, tool-observation and assistant-turn caps default to null
 # in the YAML. All generated tokens and observations share max_response_length.
@@ -151,8 +151,8 @@ REF=(
 )
 
 ENVIRONMENT_AND_REWARD=(
-    "omniarl.max_tool_calls=${max_tool_calls}"
-    "omniarl.max_tool_errors=${max_tool_errors}"
+    "omniarl.max_env_steps=${max_env_steps}"
+     "omniarl.max_tool_errors=${max_tool_errors}"
     "custom_reward_function.reward_kwargs.concurrency=${judge_concurrency}"
 )
 

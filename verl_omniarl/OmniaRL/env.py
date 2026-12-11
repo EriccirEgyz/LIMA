@@ -54,24 +54,29 @@ class NativeSession:
         self.env = InlineTaskEnv(mode="train", verbose=False)
         self.observation, self.info = self.env.reset(seed=seed, task_index=0)
         self.tool_names = {tool["function"]["name"] for tool in self.env.tools}
+        self.env_steps = 0
+
+    def _step_result(self, observation, terminated, truncated, info) -> dict:
+        # Match native TaskSolveAgent: one completed environment action is one step.
+        self.env_steps += 1
+        return {"observation": observation, "terminated": terminated, "truncated": truncated,
+                "env_steps": self.env_steps,
+                "info": {key: info[key] for key in ("error_type", "tool_exception", "dropped_arguments",
+                                                    "termination_reason") if key in info}}
 
     def step(self, name: str, arguments: dict) -> dict:
         call = {"name": name, "arguments": deepcopy(arguments)}
         if name not in self.tool_names:
             observation = {"type": "tool", "content": f"Error: tool {name!r} is not available"}
             self.env._record_step(call, observation, False, 0.0)
-            return {"observation": observation, "terminated": False, "truncated": False,
-                    "info": {"error_type": "invalid_action"}}
+            return self._step_result(observation, False, False, {"error_type": "invalid_action"})
         action = {"tool_calls": [{"type": "function", "function": call}]}
         observation, _, terminated, truncated, info = self.env.step(action)
-        return {"observation": observation, "terminated": terminated, "truncated": truncated,
-                "info": {key: info[key] for key in ("error_type", "tool_exception", "dropped_arguments",
-                                                    "termination_reason") if key in info}}
+        return self._step_result(observation, terminated, truncated, info)
 
     def finish(self, content: str) -> dict:
         observation, _, terminated, truncated, info = self.env.step({"content": content})
-        return {"observation": observation, "terminated": terminated, "truncated": truncated,
-                "info": {"termination_reason": info.get("termination_reason")}}
+        return self._step_result(observation, terminated, truncated, info)
 
     def snapshot(self) -> dict:
         from omniabench_env.utils.env_util import get_state_info
@@ -81,7 +86,7 @@ class NativeSession:
                       for step in self.env.trajectory]
         return deepcopy({"init_state": self.env.init_state,
                          "final_state": get_state_info(self.env.env_instance),
-                         "trajectory": trajectory})
+                         "trajectory": trajectory, "env_steps": self.env_steps})
 
 
 class AsyncEnvSession:
