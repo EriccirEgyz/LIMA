@@ -86,8 +86,8 @@ custom_reward_function:
     model: ${oc.env:OMNIARL_JUDGE_MODEL,null}
     base_url: ${oc.env:OMNIARL_JUDGE_BASE_URL,null}
     timeout: 120
-    attempts: 8
-    total_timeout: 600
+    attempts: 16
+    total_timeout: 1200
     concurrency: 2
     max_tokens: 8192
     audit_dir: ${oc.env:OMNIARL_LOG_ROOT}/trajectories
@@ -130,7 +130,10 @@ omniarl:
   env_seed: 42
   tool_timeout_seconds: 60
   max_tool_calls: 200
-  # Optional positive limits; null leaves only the total token and tool-call budgets.
+  # Cumulative execution failures per episode; successes do not reset this count.
+  # Null disables this limit. Format errors still end the episode immediately.
+  max_tool_errors: 20
+  # Optional positive limits; null disables each corresponding extra limit.
   max_assistant_turns: null
   max_new_tokens_per_turn: null
   max_tool_response_tokens: null

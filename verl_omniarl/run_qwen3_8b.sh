@@ -35,6 +35,7 @@ max_prompt_length=16384 # 实测DAG-S的200题最长为9551 tokens，198/200题�
 max_response_length=24576 # 40960-16384 (这里可以考虑下32768-16384)
 # Includes all model turns and tool observations.
 max_tool_calls=200 # 这个设置源自omniabench，它的DAG-S默认最多执行200个环境步骤，然后每步在prompt上要求最多进行一次工具调用
+max_tool_errors=20 # Cumulative per episode; null disables only this error cap.
 # Per-turn generation, tool-observation and assistant-turn caps default to null
 # in the YAML. All generated tokens and observations share max_response_length.
 
@@ -58,7 +59,7 @@ total_training_steps="${TOTAL_TRAINING_STEPS:-null}" # null: derive from epochs.
 save_freq="${SAVE_FREQ:-1}"
 test_freq="${TEST_FREQ:-5}" # Only used when VAL_FILE is provided.
 project_name=OmniaRL
-experiment_name="${EXPERIMENT_NAME:-qwen3_8b_dag_s_grpo}"
+experiment_name="${EXPERIMENT_NAME:-qwen3_8b_dag_s_grpo_toolerr20}"
 # Set OMNIARL_JUDGE_MODEL, OMNIARL_JUDGE_BASE_URL, OMNIARL_JUDGE_API_KEY in
 # your shell. Do not write credentials here or enable shell tracing (set -x).
 ########################### end user-adjustable ###########################
@@ -151,6 +152,7 @@ REF=(
 
 ENVIRONMENT_AND_REWARD=(
     "omniarl.max_tool_calls=${max_tool_calls}"
+    "omniarl.max_tool_errors=${max_tool_errors}"
     "custom_reward_function.reward_kwargs.concurrency=${judge_concurrency}"
 )
 

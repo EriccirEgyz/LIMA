@@ -83,6 +83,7 @@ def configuration(runtime_root):
         "reward_model": {"enable": False, "enable_resource_pool": False},
         "omniarl": {"envs_per_worker": None, "runtime_root": runtime_root, "env_seed": 42,
                     "tool_timeout_seconds": 15, "max_assistant_turns": None, "max_tool_calls": 10,
+                    "max_tool_errors": 20,
                     "max_new_tokens_per_turn": None, "max_tool_response_tokens": None},
     })
 
@@ -382,7 +383,8 @@ class EnvironmentTests(unittest.IsolatedAsyncioTestCase):
 
 class RealSnapshotTests(unittest.IsolatedAsyncioTestCase):
     async def test_real_tool_mutations_survive_rpc_judge_and_audit(self):
-        source = Path(__file__).resolve().parents[3] / "data/rl/dag_s/train.json"
+        default = Path(__file__).resolve().parents[3] / "data/rl/dag_s/train.json"
+        source = Path(os.environ.get("OMNIARL_TEST_DATA", str(default)))
         if not source.is_file():
             self.skipTest("Local DAG-S dataset is required for real environment regression")
         tasks = {item["global_id"]: item for item in json.loads(source.read_text())}
@@ -622,27 +624,38 @@ class RewardTests(unittest.IsolatedAsyncioTestCase):
         request = AsyncMock(side_effect=self.http_error(504))
         with patch("OmniaRL.reward.asyncio.sleep", new_callable=AsyncMock) as sleep, \
                 patch("OmniaRL.reward.random.uniform", return_value=1):
-            with self.assertRaisesRegex(JudgeError, "failed after 8 attempts") as caught:
+            with self.assertRaisesRegex(JudgeError, "failed after 16 attempts") as caught:
                 await judge_evidence(self.evidence(), request)
-        self.assertEqual(request.await_count, 8)
-        self.assertEqual([call.args[0] for call in sleep.await_args_list], [5, 10, 20, 40, 60, 60, 60])
-        self.assertEqual(len(caught.exception.attempt_logs), 8)
+        self.assertEqual(request.await_count, 16)
+        self.assertEqual([call.args[0] for call in sleep.await_args_list], [5, 10, 20, 40] + [60] * 11)
+        self.assertEqual(len(caught.exception.attempt_logs), 16)
         self.assertIn("HTTP 504", str(caught.exception))
 
-    async def test_invalid_judgements_can_recover_on_eighth_attempt(self):
+    async def test_invalid_judgements_can_recover_on_sixteenth_attempt(self):
         for invalid in ("not JSON", json.dumps({"items": []})):
-            with self.subTest(content=invalid), patch("OmniaRL.reward.asyncio.sleep", new_callable=AsyncMock):
+            with self.subTest(content=invalid):
                 bad = {"content": invalid, "total_tokens": 2}
-                request = AsyncMock(side_effect=[bad] * 7 + [self.valid_response()])
-                grade = await judge_evidence(self.evidence(), request)
-                self.assertEqual(request.await_count, 8)
+                responses = iter([bad] * 15 + [self.valid_response()])
+                clock = SimpleNamespace(now=0)
+                async def response(messages):
+                    clock.now += 10
+                    return next(responses)
+                async def sleep(delay):
+                    clock.now += delay
+                request = AsyncMock(side_effect=response)
+                with patch("OmniaRL.reward.time", SimpleNamespace(monotonic=lambda: clock.now)), \
+                        patch("OmniaRL.reward.asyncio.sleep", side_effect=sleep), \
+                        patch("OmniaRL.reward.random.uniform", return_value=1):
+                    grade = await judge_evidence(self.evidence(), request)
+                self.assertEqual(request.await_count, 16)
                 self.assertEqual(grade["avg_result"], 1.0)
-                self.assertEqual(grade["judge_meta"]["llm_calls"], 8)
-                self.assertEqual(grade["judge_meta"]["total_tokens"], 24)
-                self.assertEqual(len(grade["judge_meta"]["attempt_logs"]), 8)
+                self.assertEqual(grade["judge_meta"]["llm_calls"], 16)
+                self.assertEqual(grade["judge_meta"]["total_tokens"], 40)
+                self.assertEqual(grade["judge_meta"]["elapsed_seconds"], 895)
+                self.assertEqual(len(grade["judge_meta"]["attempt_logs"]), 16)
 
     async def test_invalid_judgements_stop_at_configured_attempt_limit(self):
-        for attempts in (1, 5, 8):
+        for attempts in (1, 5, 8, 16):
             with self.subTest(attempts=attempts), \
                     patch("OmniaRL.reward.asyncio.sleep", new_callable=AsyncMock) as sleep:
                 request = AsyncMock(return_value={"content": "not JSON"})
@@ -654,14 +667,14 @@ class RewardTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_invalid_and_transport_errors_share_attempt_budget(self):
         bad = {"content": "not JSON"}
-        request = AsyncMock(side_effect=[self.http_error(504), bad] * 4 + [self.valid_response()])
+        request = AsyncMock(side_effect=[self.http_error(504), bad] * 8 + [self.valid_response()])
         with patch("OmniaRL.reward.asyncio.sleep", new_callable=AsyncMock):
-            with self.assertRaisesRegex(JudgeError, "failed after 8 attempts") as caught:
+            with self.assertRaisesRegex(JudgeError, "failed after 16 attempts") as caught:
                 await judge_evidence(self.evidence(), request)
-        self.assertEqual(request.await_count, 8)
-        self.assertEqual(len(caught.exception.attempt_logs), 8)
-        self.assertEqual(sum("validation_error" in log for log in caught.exception.attempt_logs), 4)
-        self.assertEqual(sum(log.get("http_status") == 504 for log in caught.exception.attempt_logs), 4)
+        self.assertEqual(request.await_count, 16)
+        self.assertEqual(len(caught.exception.attempt_logs), 16)
+        self.assertEqual(sum("validation_error" in log for log in caught.exception.attempt_logs), 8)
+        self.assertEqual(sum(log.get("http_status") == 504 for log in caught.exception.attempt_logs), 8)
 
     async def test_retry_after_seconds_and_http_dates_are_respected(self):
         import time
@@ -677,7 +690,7 @@ class RewardTests(unittest.IsolatedAsyncioTestCase):
                 sleep.assert_awaited_once_with(delay)
 
     async def test_retry_after_cannot_exceed_total_budget(self):
-        request = AsyncMock(side_effect=self.http_error(429, {"Retry-After": "601"}))
+        request = AsyncMock(side_effect=self.http_error(429, {"Retry-After": "1201"}))
         with patch("OmniaRL.reward.asyncio.sleep", new_callable=AsyncMock) as sleep:
             with self.assertRaisesRegex(JudgeError, "total timeout"):
                 await judge_evidence(self.evidence(), request)
@@ -823,6 +836,109 @@ class RolloutTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(evidence["termination_reason"], "MAX_TOOL_CALLS")
         self.assertTrue(evidence["truncated"])
 
+    async def test_twentieth_tool_error_stops_mid_batch_and_keeps_partial_progress(self):
+        invalid = {"name": "unavailable_tool", "arguments": {}}
+        failing = {"name": "update_event", "arguments": {"event_id": "missing", "title": "unused"}}
+        missing_argument = {"name": "create_event", "arguments": {"event_id": "never_created"}}
+
+        def configure(cfg):
+            cfg.omniarl.max_tool_calls = 200
+            cfg.actor_rollout_ref.rollout.response_length = 32768
+
+        replies = [response(*([invalid] * 9)), response(CREATE), response(*([failing] * 10)),
+                   response(missing_argument, UPDATE), response(final="Must not be generated")]
+        with tempfile.TemporaryDirectory() as root:
+            output, server = await self.run_loop(replies, root, configure)
+            self.assertEqual(list(Path(root).iterdir()), [])
+        evidence = output.extra_fields["omni_evidence"]
+        self.assertEqual(evidence["tool_errors"], 20)
+        self.assertEqual(evidence["tool_calls"], 21)
+        self.assertEqual(evidence["assistant_turns"], 4)
+        self.assertEqual(evidence["termination_reason"], "MAX_TOOL_ERRORS")
+        self.assertTrue(evidence["truncated"])
+        self.assertEqual(evidence["final_state"]["events"], {"e": "initial"})
+        self.assertEqual(evidence["final_state"]["order"], ["create"])
+        actions = [step["action"] for step in evidence["trajectory"] if "action" in step]
+        self.assertEqual(len(actions), 21)
+        self.assertEqual(actions[-1], missing_argument)
+        self.assertEqual(len(server.prompts), 4)
+        self.assertIn("not available", self.tokenizer.decode(server.prompts[1]))
+        self.assertIn("Missing event", self.tokenizer.decode(server.prompts[3]))
+        observed = [message for message in evidence["messages"] if message["role"] == "tool"]
+        self.assertEqual(len(observed), 21)
+        self.assertIn("TypeError", observed[-1]["content"])
+        self.assertIn("title", observed[-1]["content"])
+        # Keep the entire sampled action, including the unexecuted call in its final batch.
+        sampled = [token for token, mask in zip(output.response_ids, output.response_mask, strict=True) if mask]
+        self.assertEqual(sampled, sum(server.generated, []))
+        self.assertEqual(len(output.response_logprobs), len(output.response_ids))
+        for prob, mask in zip(output.response_logprobs, output.response_mask, strict=True):
+            self.assertEqual(prob, -0.25 if mask else 0.0)
+
+    async def test_tool_error_budget_can_be_disabled(self):
+        invalid = {"name": "unavailable_tool", "arguments": {}}
+
+        def configure(cfg):
+            cfg.omniarl.max_tool_calls = 200
+            cfg.omniarl.max_tool_errors = None
+            cfg.actor_rollout_ref.rollout.response_length = 8192
+
+        with tempfile.TemporaryDirectory() as root:
+            output, _ = await self.run_loop([
+                response(*([invalid] * 21), CREATE, UPDATE), response(final="Task Completed")], root, configure)
+        evidence = output.extra_fields["omni_evidence"]
+        self.assertEqual(evidence["tool_errors"], 21)
+        self.assertEqual(evidence["tool_calls"], 23)
+        self.assertEqual(evidence["final_state"]["events"], {"e": "updated"})
+        self.assertEqual(evidence["termination_reason"], "USER_STOP")
+        self.assertFalse(evidence["truncated"])
+
+    async def test_tool_error_count_is_local_to_each_episode(self):
+        invalid = {"name": "unavailable_tool", "arguments": {}}
+        with tempfile.TemporaryDirectory() as root:
+            config = configuration(root)
+            config.omniarl.max_tool_errors = 2
+            server = FakeServer(self.tokenizer, [response(invalid), response(final="Task Completed")] * 2)
+            loop = DagSAgentLoop(SimpleNamespace(config=config), server, self.tokenizer, None)
+            for _ in range(2):
+                output = await loop.run({"logprobs": True}, omni_task=normalize_task(make_task()), uid="same-task")
+                evidence = output.extra_fields["omni_evidence"]
+                self.assertEqual(evidence["tool_errors"], 1)
+                self.assertEqual(evidence["termination_reason"], "USER_STOP")
+
+    async def test_business_failures_repeats_and_dropped_arguments_do_not_count(self):
+        task = make_task()
+        task["env_class_code"] += '''
+    def business_failure(self):
+        return {"success": False, "error": "tool_exception: business failure, not a raised exception"}
+'''
+        task["candidate_tools"].append({"type": "function", "function": {
+            "name": "business_failure", "description": "Return a business failure",
+            "parameters": {"type": "object", "properties": {}}}})
+        business = {"name": "business_failure", "arguments": {}}
+        create_with_extra = deepcopy(CREATE)
+        create_with_extra["arguments"]["unknown_argument"] = "ignored by native sanitization"
+        with tempfile.TemporaryDirectory() as root:
+            output, server = await self.run_loop([
+                response(business, business, create_with_extra, CREATE), response(final="Task Completed")],
+                root, lambda cfg: setattr(cfg.omniarl, "max_tool_errors", 1), task=task)
+        evidence = output.extra_fields["omni_evidence"]
+        self.assertEqual(evidence["tool_errors"], 0)
+        self.assertEqual(evidence["tool_calls"], 4)
+        self.assertEqual(evidence["final_state"]["order"], ["create", "create"])
+        self.assertEqual(evidence["termination_reason"], "USER_STOP")
+        self.assertIn("business failure", self.tokenizer.decode(server.prompts[1]))
+
+    async def test_environment_failure_is_not_a_tool_error_episode(self):
+        with tempfile.TemporaryDirectory() as root, patch("OmniaRL.agent_loop.AsyncEnvSession") as factory:
+            session = factory.return_value.__aenter__.return_value
+            session.request.side_effect = EnvironmentError("Environment step: TimeoutError")
+            with self.assertRaisesRegex(EnvironmentError, "Environment step"):
+                await self.run_loop([response(CREATE)], root,
+                                    lambda cfg: setattr(cfg.omniarl, "max_tool_errors", 1))
+            session.request.assert_awaited_once_with("step", **CREATE)
+            factory.return_value.__aexit__.assert_awaited_once()
+
     async def test_token_budget_never_executes_incomplete_tool_call(self):
         with tempfile.TemporaryDirectory() as root:
             output, _ = await self.run_loop([response(CREATE)], root,
@@ -938,7 +1054,8 @@ class RolloutTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_invalid_optional_limits_fail_before_environment_start(self):
         with tempfile.TemporaryDirectory() as root:
-            for name in ("envs_per_worker", "max_new_tokens_per_turn", "max_tool_response_tokens", "max_assistant_turns"):
+            for name in ("envs_per_worker", "max_tool_errors", "max_new_tokens_per_turn",
+                         "max_tool_response_tokens", "max_assistant_turns"):
                 for value in (0, -1, 1.5, True, "4096"):
                     with self.subTest(name=name, value=value), patch("OmniaRL.agent_loop.AsyncEnvSession") as env:
                         with self.assertRaisesRegex(ValueError, name):
@@ -948,9 +1065,12 @@ class RolloutTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_malformed_tool_output_is_model_error(self):
         with tempfile.TemporaryDirectory() as root:
-            output, _ = await self.run_loop(["<think>x</think><tool_call>{bad}</tool_call><|im_end|>"], root)
+            output, server = await self.run_loop([
+                "<think>x</think><tool_call>{bad}</tool_call><|im_end|>", response(CREATE)], root)
         self.assertEqual(output.extra_fields["omni_evidence"]["termination_reason"], "MODEL_OUTPUT_ERROR")
         self.assertEqual(output.extra_fields["omni_evidence"]["tool_calls"], 0)
+        self.assertEqual(output.extra_fields["omni_evidence"]["tool_errors"], 0)
+        self.assertEqual(len(server.prompts), 1)
 
     async def test_dataset_keeps_hidden_state_and_rubrics_out_of_prompt(self):
         with tempfile.TemporaryDirectory() as root:
@@ -975,18 +1095,21 @@ class RolloutTests(unittest.IsolatedAsyncioTestCase):
             async def remote(self, data):
                 evidence = data.non_tensor_batch["tool_extra_fields"][0]["omni_evidence"]
                 score = float(evidence["final_state"]["events"].get("e") == "updated")
-                return {"reward_score": score, "reward_extra_info": {"score": score}}
+                return {"reward_score": score, "reward_extra_info": {
+                    "score": score, "termination_reason": evidence["termination_reason"]}}
 
         register("dag_s_agent")(DagSAgentLoop)
         outputs = []
         with tempfile.TemporaryDirectory() as root:
             worker = AgentLoopWorkerBase.__new__(AgentLoopWorkerBase)
             worker.config = configuration(root)
+            worker.config.omniarl.max_tool_errors = 1
             worker.tokenizer, worker.processor = self.tokenizer, None
             worker.reward_router_address = None
             worker.reward_manager_worker = SimpleNamespace(compute_score=RemoteReward())
             for replies in ([response(CREATE, UPDATE), response(final="Task Completed")],
-                            [response(final="Task Completed")]):
+                            [response(final="Task Completed")],
+                            [response(CREATE, UPDATE, {"name": "unavailable_tool", "arguments": {}})]):
                 worker.server_manager = FakeServer(self.tokenizer, replies)
                 outputs.append(await worker._run_agent_loop(
                     {"logprobs": True}, {"step": 0, "sample_index": 0, "rollout_n": 2, "validate": False},
@@ -995,11 +1118,14 @@ class RolloutTests(unittest.IsolatedAsyncioTestCase):
                 ))
             batch = worker._postprocess(outputs)
         scores = NaiveRewardManager(self.tokenizer, 0)(batch)
-        self.assertEqual(scores.sum(-1).tolist(), [1.0, 0.0])
-        advantages, _ = compute_grpo_outcome_advantage(scores, batch.batch["response_mask"], np.array(["g", "g"]))
+        self.assertEqual(scores.sum(-1).tolist(), [1.0, 0.0, 1.0])
+        self.assertEqual(batch.non_tensor_batch["termination_reason"].tolist(),
+                         ["USER_STOP", "USER_STOP", "MAX_TOOL_ERRORS"])
+        advantages, _ = compute_grpo_outcome_advantage(scores, batch.batch["response_mask"], np.array(["g", "g", "g"]))
         mask = batch.batch["response_mask"].bool()
         self.assertTrue(torch.all(advantages[0][mask[0]] > 0))
         self.assertTrue(torch.all(advantages[1][mask[1]] < 0))
+        self.assertTrue(torch.all(advantages[2][mask[2]] > 0))
         self.assertTrue(torch.all(advantages[~mask] == 0))
 
 
@@ -1041,10 +1167,11 @@ class ConfigTests(unittest.TestCase):
             self.assertTrue(config.actor_rollout_ref.rollout.free_cache_engine)
             self.assertFalse(config.trainer.val_before_train)
             self.assertLess(config.trainer.test_freq, 0)
-            self.assertEqual(config.custom_reward_function.reward_kwargs.attempts, 8)
+            self.assertEqual(config.custom_reward_function.reward_kwargs.attempts, 16)
             self.assertEqual(config.custom_reward_function.reward_kwargs.timeout, 120)
-            self.assertEqual(config.custom_reward_function.reward_kwargs.total_timeout, 600)
+            self.assertEqual(config.custom_reward_function.reward_kwargs.total_timeout, 1200)
             self.assertEqual(config.omniarl.max_tool_calls, 200)
+            self.assertEqual(config.omniarl.max_tool_errors, 20)
             self.assertIsNone(config.omniarl.envs_per_worker)
             limits = ("max_new_tokens_per_turn", "max_tool_response_tokens", "max_assistant_turns")
             for name in limits:
@@ -1055,6 +1182,8 @@ class ConfigTests(unittest.TestCase):
                 "omniarl.max_assistant_turns=100"])
             self.assertEqual(explicit.omniarl.envs_per_worker, 2)
             self.assertEqual([explicit.omniarl[name] for name in limits], [10000, 4096, 100])
+            disabled = compose(config_name="dag_s_grpo", overrides=["omniarl.max_tool_errors=null"])
+            self.assertIsNone(disabled.omniarl.max_tool_errors)
 
     def test_ray_workers_receive_resolved_environment_paths(self):
         from hydra import compose, initialize_config_dir
@@ -1113,10 +1242,12 @@ class RewardHookTests(unittest.IsolatedAsyncioTestCase):
         task = normalize_task(make_task())
         evidence = {"task_text": task["task"], "init_state": {}, "final_state": {}, "messages": [],
                     "trajectory": [], "rubrics": task["rubrics"], "lang": "en", "global_id": "0",
-                    "rollout_id": "hook-test", "task_sha256": "test", "termination_reason": "USER_STOP"}
+                    "rollout_id": "hook-test", "task_sha256": "test", "termination_reason": "MAX_TOOL_ERRORS"}
         for key in ("truncated", "tool_calls", "tool_errors", "assistant_turns", "observation_truncations",
                     "model_tokens", "prompt_tokens", "response_tokens"):
             evidence[key] = 0
+        evidence.update(truncated=True, tool_calls=22, tool_errors=20,
+                        final_state={"events": {"e": "updated"}})
         seen, clients = [], []
 
         class FakeClient:
@@ -1130,7 +1261,7 @@ class RewardHookTests(unittest.IsolatedAsyncioTestCase):
             async def create(self, **kwargs):
                 seen.append(kwargs)
                 items = [{**r, "passed": True, "earned_score": r["points"]} for r in task["rubrics"]]
-                if len(seen) < 8:
+                if len(seen) < 16:
                     if len(seen) % 2:
                         items[0]["points"] = 999
                     else:
@@ -1140,7 +1271,7 @@ class RewardHookTests(unittest.IsolatedAsyncioTestCase):
                                        usage=SimpleNamespace(total_tokens=23))
 
         with tempfile.TemporaryDirectory() as root:
-            budget = 600
+            budget = 1200
             async def reward_fn(**kwargs):
                 return await compute_score(**kwargs, audit_dir=root, total_timeout=budget)
             data = DataProto(batch=TensorDict({"responses": torch.tensor([[1]]),
@@ -1157,15 +1288,18 @@ class RewardHookTests(unittest.IsolatedAsyncioTestCase):
                 result = await manager.run_single(data)
             self.assertEqual(result["reward_score"], 1.0)
             self.assertEqual(result["reward_extra_info"]["full_success"], 1.0)
+            self.assertEqual(result["reward_extra_info"]["tool_errors"], 20)
+            self.assertEqual(result["reward_extra_info"]["truncated"], 1.0)
             self.assertEqual(clients[0]["max_retries"], 0)
             self.assertEqual(seen[0]["extra_body"], {"thinking": {"type": "disabled"}})
             self.assertEqual(seen[0]["temperature"], 0.0)
             audit = json.loads((Path(root) / "hook-test.json").read_text())
             self.assertEqual(audit["status"], "scored")
-            self.assertEqual(audit["grade"]["judge_meta"]["total_tokens"], 23 * 8)
-            self.assertEqual(audit["grade"]["judge_meta"]["llm_calls"], 8)
+            self.assertEqual(audit["evidence"], evidence)
+            self.assertEqual(audit["grade"]["judge_meta"]["total_tokens"], 23 * 16)
+            self.assertEqual(audit["grade"]["judge_meta"]["llm_calls"], 16)
             attempts = audit["grade"]["judge_meta"]["attempt_logs"]
-            self.assertEqual(len(attempts), 8)
+            self.assertEqual(len(attempts), 16)
             self.assertEqual(json.loads(attempts[0]["content"])["items"][0]["points"], 999)
             self.assertNotIn("earned_score", json.loads(attempts[1]["content"])["items"][0])
             self.assertTrue(all("repairs" not in attempt for attempt in attempts))

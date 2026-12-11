@@ -45,11 +45,19 @@ RL 输入及来源清单保存在 `LIMA/data/rl/dag_s/{train.json,manifest.json}
   工具名限制在该题公布的工具表内。模型一次输出多个调用时，按输出顺序执行。
 - 工具业务错误返回给 policy；无效模型格式、步数和 token 预算耗尽保留实际部分进度并评分。
   不额外加入格式/长度惩罚，KL 使用 actor loss。
+- 每条轨迹累计最多 20 次工具执行错误，成功调用不清零：`invalid_action` 表示调用未公布的工具，
+  或原生环境判定该动作为无效；`tool_exception` 表示原生环境捕获了执行异常
+  （如缺少必填参数、工具执行中抛异常）。同一调用同时带 `error_type` 和 `tool_exception`
+  标志也只计一次；该标志本身不能判定异常责任。
+  普通 `success=false` 业务返回、合法重复调用、仅有 `dropped_arguments` 不计入。
+  前 19 次错误照常反馈给 policy；第 20 次保留错误返回和最终状态，以 `MAX_TOOL_ERRORS`
+  截断当前轨迹，同批尚未执行的调用立即停止。仍按 rubric 评估实际进度，不强制零分或额外扣分。
+  格式解析失败仍以 `MODEL_OUTPUT_ERROR` 立即结束，不使用该工具错误预算。
 - 环境进程异常、超时，或裁判重试预算耗尽，会明确报错并停止当前训练批次，
   不生成伪造的零分，也不偷偷丢弃同题组中的部分采样。
 - 裁判逐项 `points` 必须匹配原 rubric，缺失 `earned_score` 或分数冲突视为无效，不自动修补。
-  无效 JSON/逐项评分与临时 API 故障共用 `attempts` 预算，默认最多 8 次请求（含首次）；
-  单次请求上限 120 秒，请求与退避等待合计最多 600 秒，可能在第 8 次之前结束。
+  无效 JSON/逐项评分与临时 API 故障共用 `attempts` 预算，默认最多 16 次请求（含首次）；
+  单次请求上限 120 秒，请求与退避等待合计最多 1200 秒，可能在第 16 次之前结束。
   不可重试的 HTTP 错误立即报错；每次请求保留原提示与证据，响应和校验结果写入审计。
 - 使用原生 judge 请求参数构造方法和 `temperature=0`，显式指定裁判模型与服务。
   裁判服务的真实行为及评分一致性仍需在付费验收阶段校准。
@@ -68,6 +76,8 @@ bash OmniaRL/verify.sh
 测试使用真实 Qwen3 tokenizer、原生测试环境，以及 verl 的 reward tensor / GRPO 接口，
 模型生成和裁判响应使用可控替身。它们不加载模型权重、不调用付费 API，不执行优化器更新。
 可用 `OMNIARL_TEST_MODEL=/path/to/checkpoint` 指定 tokenizer。
+可用 `OMNIARL_TEST_DATA=/path/to/train.json` 指定真实环境回归的数据文件，默认读取本工作区的 DAG-S 数据；
+设置 `OMNIARL_CACHE_ROOT=/tmp/omniarl-toolerr-tests` 可将离线测试临时文件放入独立位置。
 
 全任务环境和长度检查：
 
@@ -104,7 +114,7 @@ bash OmniaRL/run_dag_s.sh
 默认是 4 个任务 × 每题 8 条采样、2 次训练更新、学习率 `1e-6`、KL 系数 `0.001`。
 这是小规模验收配置，尚未针对本机 GPU 和长轨迹做显存/吞吐调优。
 上下文预算为 16,384 prompt + 24,576 response = 40,960，response 包含工具观察；
-每题最多 200 次工具调用。默认不再单独限制单次生成长度、单条工具返回长度或
+每题最多 200 次工具调用、累计 20 次工具执行错误。默认不再单独限制单次生成长度、单条工具返回长度或
 assistant 轮数；每次生成最多使用剩余总 token 预算，工具返回完整保留。
 如果完整工具观察无法在总 response 预算内放入并继续生成，任务以
 `MAX_RESPONSE_TOKENS` 结束，按已执行动作的实际状态评分，不向模型注入部分观察。
@@ -116,6 +126,8 @@ assistant 轮数；每次生成最多使用剩余总 token 预算，工具返回
 单次生成上限，但这不代表整个训练和评测协议已经对齐。
 显式单轮限制耗尽且模型未输出 EOS 时，整条任务以 `MAX_TURN_TOKENS` 结束；
 显式工具返回限制只保留前指定数量的内容 tokens，并附截断提示。
+`omniarl.max_tool_errors` 默认为 `20`，可设正整数调整；设为 `null` 关闭工具错误次数上限。
+这不关闭格式检查、200 次工具调用上限或总 token 预算。非法值同样在环境启动前报错。
 
 通过命令行覆盖配置，例如 `data.train_batch_size=8 actor_rollout_ref.actor.ppo_mini_batch_size=8`。
 增加 `trainer.total_training_steps` 时需保证 `trainer.total_epochs` 足够提供相应批次。
@@ -128,7 +140,7 @@ Ray 使用独立 local 集群和短缓存根目录，脚本不调用全局 `ray 
 默认日志为 `LIMA/logs/dag_s_rl/<run>/`。checkpoint 继承 verl 的默认布局：
 `LIMA/verl_omniarl/checkpoints/<project_name>/<experiment_name>/global_step_<step>/`。
 项目名默认为 `OmniaRL`；公共入口的实验名为 `dag_s_smoke`，Qwen3-8B 脚本默认为
-`qwen3_8b_dag_s_grpo`，可用 `EXPERIMENT_NAME` 修改。checkpoint 目录不带启动时间戳，
+`qwen3_8b_dag_s_grpo_toolerr20`，可用 `EXPERIMENT_NAME` 修改。checkpoint 目录不带启动时间戳，
 同一实验名配合默认 `trainer.resume_mode=auto` 查找已有 checkpoint；独立实验使用不同实验名。
 如需自定义目录，直接传入 `trainer.default_local_dir=/path/to/checkpoints`。
 原先位于 `results/dag_s_rl/` 下的 checkpoint 保留原位，不会自动迁移到新目录。
@@ -142,6 +154,22 @@ python -B -m OmniaRL.summarize /path/to/run/trajectories --group-size 8
 并明确关闭验证。若开启验证，需要另行提供经 SFT 历史和任务/环境来源审查的独立数据。
 使用 route4 训练后的 route4 分数只能作为训练内诊断，不作为未见任务泛化成绩。
 
+## 工具错误上限与已有 checkpoint
+
+工具错误上限现已集成到本工作区。Qwen3-8B 脚本默认使用
+`qwen3_8b_dag_s_grpo_toolerr20`，checkpoint 写入
+`LIMA/verl_omniarl/checkpoints/OmniaRL/qwen3_8b_dag_s_grpo_toolerr20/`。
+默认 `trainer.resume_mode=auto` 在该实验目录内查找 checkpoint；原实验目录及 checkpoint 保留。
+
+如需从旧 checkpoint 接着训练，可在启动命令末尾追加
+`trainer.resume_mode=resume_path trainer.resume_from_path=/absolute/path/to/global_step_N`
+和 `trainer.del_local_ckpt_after_load=false`，并保留新版独立输出目录。
+恢复后的 rollout 使用当前配置，默认启用 20 次错误上限；若要沿用此前不设工具错误上限的规则，
+显式追加 `omniarl.max_tool_errors=null`。需要沿用旧实验输出目录时，可用 `EXPERIMENT_NAME` 指定旧名。
+
+此前独立工作区 `LIMA_tool_error_limit` 仍保留，其中 `verl_omniarl/OmniaRL/` 下的
+`SOURCE_BASELINE.json`、`SOURCE_BASELINE.patch` 保存旧版来源；日常运行可以直接使用本目录的启动脚本。
+
 ## Qwen3-8B 启动脚本与训练/验证数据
 
 `verl_omniarl/run_qwen3_8b.sh` 按旧 EnvFactory 启动脚本的结构集中列出参数，
@@ -154,6 +182,7 @@ python -B -m OmniaRL.summarize /path/to/run/trajectories --group-size 8
 | 训练采样温度 / rollout TP | `0.7` / `1` |
 | prompt / 总 response 预算 | `16384` / `24576` |
 | 工具调用上限 | `200` |
+| 累计工具执行错误上限 | `20`；成功不清零，第 20 次结束当前轨迹 |
 | 单轮生成 / 单条工具返回 / assistant 轮数额外上限 | 均为 `null`，默认关闭 |
 | AgentLoop worker 数 / 每 worker 的 episode 并发上限 | `8` / `null`，默认不额外限流 |
 | SGLang 显存比例 / actor 参数和优化器 offload | `0.6` / 开启 |

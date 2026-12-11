@@ -119,6 +119,7 @@ class DagSAgentLoop(AgentLoopBase):
         max_calls = int(cfg.max_tool_calls)
         if max_calls < 1:
             raise ValueError("omniarl.max_tool_calls must be positive")
+        max_tool_errors = _optional_positive_limit(cfg, "max_tool_errors")
         max_turns = _optional_positive_limit(cfg, "max_assistant_turns")
         max_turn_tokens = _optional_positive_limit(cfg, "max_new_tokens_per_turn")
         max_observation_tokens = _optional_positive_limit(cfg, "max_tool_response_tokens")
@@ -180,7 +181,10 @@ class DagSAgentLoop(AgentLoopBase):
                     result = await env.request("step", **call)
                     metrics["tool_calls"] += time.monotonic() - start
                     tool_count += 1
-                    tool_errors += int(bool(result["info"].get("error_type")))
+                    info = result["info"]
+                    # Count execution failures once per call, not business-level failure returns.
+                    tool_errors += int(bool(info.get("tool_exception")) or
+                                       info.get("error_type") in {"invalid_action", "tool_exception"})
                     observation = str(result["observation"].get("content", ""))
                     message = {"role": "tool", "tool_call_id": assistant["tool_calls"][index]["id"],
                                "name": call["name"], "content": observation}
@@ -192,6 +196,9 @@ class DagSAgentLoop(AgentLoopBase):
                             observation = self.tokenizer.decode(observed_tokens[:max_observation_tokens])
                             observation += "\n[Tool observation truncated]"
                     observations.append({**message, "content": observation})
+                    if max_tool_errors is not None and tool_errors >= max_tool_errors:
+                        reason, truncated, stop = "MAX_TOOL_ERRORS", True, True
+                        break
                     if result["terminated"] or result["truncated"]:
                         reason = result["info"].get("termination_reason") or "ENV_TERMINATED"
                         truncated, stop = bool(result["truncated"]), True
