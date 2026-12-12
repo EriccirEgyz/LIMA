@@ -6,6 +6,7 @@ import asyncio
 import json
 import time
 from copy import deepcopy
+from contextlib import AsyncExitStack
 from uuid import uuid4
 from weakref import WeakKeyDictionary, WeakValueDictionary
 
@@ -13,6 +14,7 @@ from verl.experimental.agent_loop.agent_loop import AgentLoopBase, AgentLoopOutp
 
 from OmniaRL.env import AsyncEnvSession
 from OmniaRL.tasks import public_prompt, task_fingerprint
+from OmniaRL.user_simulator import UserSimulator, UserSimulatorError
 
 _LIMITS = WeakKeyDictionary()
 
@@ -91,6 +93,7 @@ class DagSAgentLoop(AgentLoopBase):
         rollout = self.config.actor_rollout_ref.rollout
         template_kwargs = dict(self.config.data.get("apply_chat_template_kwargs", {}))
         task = deepcopy(kwargs["omni_task"])
+        conversation = task.get("interaction_mode") == "conversation"
         messages, tools = public_prompt(task)
         initial_ids = self.tokenizer.apply_chat_template(messages, tools=tools, add_generation_prompt=True,
                                                           tokenize=True, **template_kwargs)
@@ -114,6 +117,9 @@ class DagSAgentLoop(AgentLoopBase):
         max_context = int(rollout.prompt_length) + max_response
         rollout_id = uuid4().hex
         env_steps = tool_count = tool_errors = assistant_turns = observation_truncations = 0
+        user_turns = int(conversation)
+        user_tokens = tool_tokens = 0
+        simulator = None
         reason, truncated = "MAX_RESPONSE_TOKENS", True
         metrics = {"generate_sequences": 0.0, "tool_calls": 0.0}
         if "max_tool_calls" in cfg:
@@ -125,7 +131,11 @@ class DagSAgentLoop(AgentLoopBase):
         max_turns = _optional_positive_limit(cfg, "max_assistant_turns")
         max_turn_tokens = _optional_positive_limit(cfg, "max_new_tokens_per_turn")
         max_observation_tokens = _optional_positive_limit(cfg, "max_tool_response_tokens")
-        async with AsyncEnvSession(task, str(cfg.runtime_root), int(cfg.env_seed), float(cfg.tool_timeout_seconds)) as env:
+        async with AsyncExitStack() as stack:
+            env = await stack.enter_async_context(AsyncEnvSession(
+                task, str(cfg.runtime_root), int(cfg.env_seed), float(cfg.tool_timeout_seconds)))
+            if conversation:
+                simulator = await stack.enter_async_context(UserSimulator.from_task(task, dict(cfg.get("user", {}))))
             while max_turns is None or assistant_turns < max_turns:
                 if env_steps >= max_env_steps:
                     reason = "MAX_ENV_STEPS"
@@ -172,13 +182,25 @@ class DagSAgentLoop(AgentLoopBase):
                         for index, call in enumerate(calls)
                     ]
                 messages.append(assistant)
-                if not calls:
-                    result = await env.request("finish", content=content)
-                    env_steps = result["env_steps"]
-                    reason = result["info"].get("termination_reason") or "USER_STOP"
-                    truncated = bool(result["truncated"])
-                    break
                 observations = []
+                if not calls:
+                    if conversation:
+                        try:
+                            reply = await simulator.respond(content)
+                        except UserSimulatorError as exc:
+                            raise UserSimulatorError(f"Task {task['global_id']}, rollout {rollout_id}: {exc}") from exc
+                        result = await env.request("finish", content=content, user_response=reply)
+                        user_turns += 1
+                        message = {"role": "user", "content": result["observation"]["content"]}
+                        messages.append(message)
+                        observations.append(message)
+                    else:
+                        result = await env.request("finish", content=content)
+                    env_steps = result["env_steps"]
+                    if not conversation or result["terminated"] or result["truncated"]:
+                        reason = result["info"].get("termination_reason") or "USER_STOP"
+                        truncated = bool(result["truncated"])
+                        break
                 stop = False
                 for index, call in enumerate(calls):
                     if env_steps >= max_env_steps:
@@ -226,6 +248,10 @@ class DagSAgentLoop(AgentLoopBase):
                 response_ids.extend(added)
                 response_mask.extend([0] * len(added))
                 context_ids.extend(added)
+                if calls:
+                    tool_tokens += len(added)
+                else:
+                    user_tokens += len(added)
                 if want_logprobs:
                     logprobs.extend([0.0] * len(added))
             snapshot = await env.request("snapshot")
@@ -242,7 +268,15 @@ class DagSAgentLoop(AgentLoopBase):
             "observation_truncations": observation_truncations, "env_seed": int(cfg.env_seed),
             "prompt_tokens": len(initial_ids), "response_tokens": len(response_ids),
             "model_tokens": sum(response_mask),
+            "interaction_mode": task.get("interaction_mode", "non_conversation"),
+            "user_turns": user_turns, "user_tokens": user_tokens, "tool_tokens": tool_tokens,
         }
+        if simulator is not None:
+            evidence["user_simulator"] = {
+                "model": simulator.model, "calls": simulator.calls, "tokens": simulator.tokens,
+                "seconds": simulator.seconds,
+                "initial_prompt_sha256": task["user_simulator"]["prompt_sha256"],
+            }
         return AgentLoopOutput(prompt_ids=initial_ids, response_ids=response_ids, response_mask=response_mask,
                                response_logprobs=logprobs if want_logprobs else None,
                                num_turns=len(messages) - 1, metrics=metrics,

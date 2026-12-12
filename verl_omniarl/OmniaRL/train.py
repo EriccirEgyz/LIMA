@@ -22,6 +22,17 @@ def check_source() -> str:
     return str(actual)
 
 
+def validate_dialogue(tasks, settings):
+    conversation = [t for t in tasks if t.get("interaction_mode") == "conversation"]
+    if not conversation:
+        return
+    from OmniaRL.user_simulator import UserSimulator
+
+    # Constructing this client wrapper validates settings but makes no network request.
+    for task in conversation:
+        UserSimulator.from_task(task, dict(settings.get("user", {})))
+
+
 def validate_training(config):
     from transformers import AutoConfig, AutoTokenizer
 
@@ -49,8 +60,15 @@ def validate_training(config):
     tokenizer = AutoTokenizer.from_pretrained(model, local_files_only=True)
     dataset = DagSDataset(config.data.train_files, tokenizer, config.data,
                          max_samples=int(config.data.get("train_max_samples", -1)))
+    validate_dialogue(dataset.tasks, config.omniarl)
     batch = int(config.data.get("gen_batch_size") or config.data.train_batch_size)
-    if len(dataset) < batch:
+    if (config.data.get("sampler") or {}).get("class_name") == "MixedTaskSampler":
+        from OmniaRL.sampler import MixedTaskSampler
+
+        sampler = MixedTaskSampler(dataset, config.data)
+        print(f"Mixed task quota per batch: non_conversation={sampler.quotas[0]}, "
+              f"conversation={sampler.quotas[1]}; batches per epoch={sampler.batches}", flush=True)
+    elif len(dataset) < batch:
         raise ValueError(f"Only {len(dataset)} tasks for batch_size={batch}; drop_last would empty the loader")
     mini_batch = int(config.actor_rollout_ref.actor.ppo_mini_batch_size)
     if batch % mini_batch:

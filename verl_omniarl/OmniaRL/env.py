@@ -26,9 +26,13 @@ class NativeSession:
     def __init__(self, task: dict, workspace: str, seed: int):
         load_runtime()
         from omniabench_env.rl_non_conv_env import OmniaBenchNonConvRLEnv
+        from omniabench_env.rl_conv_env import OmniaBenchConvRLEnv
+        from omniabench_env.base_env import OmniaBenchBaseEnv
         from omniabench_env.utils.env_util import _resolve_task_scoped_fs_root
 
         task = normalize_task(task)
+        self.conversation = task.get("interaction_mode") == "conversation"
+        self.initial_user_message = task.get("initial_user_message")
         workspace = Path(workspace).resolve()
         workspace.mkdir(parents=True, exist_ok=True)
         source_bundle = os.environ.pop("OMNIABENCH_FS_BUNDLE_ROOT", "")
@@ -47,11 +51,44 @@ class NativeSession:
         elif source is not None and not task.get("fs_inputs"):
             raise EnvironmentError(f"Filesystem fixture is unavailable: {source}")
 
-        class InlineTaskEnv(OmniaBenchNonConvRLEnv):
+        class BufferedUser:
+            # API calls happen asynchronously in the rollout worker, never inside tool RPCs.
+            pending = None
+
+            def get_init_reply(self, **kwargs):
+                return task["initial_user_message"]
+
+            def user_step(self, agent_response):
+                if self.pending is None:
+                    raise EnvironmentError("A user reply must be supplied before a conversation step")
+                reply, self.pending = self.pending, None
+                return reply
+
+            def get_messages(self):
+                return []
+
+        conversation = self.conversation
+        native_base = OmniaBenchConvRLEnv if conversation else OmniaBenchNonConvRLEnv
+
+        class InlineTaskEnv(native_base):
+            def __init__(self):
+                if conversation:
+                    self.user_agent = BufferedUser()
+                    OmniaBenchBaseEnv.__init__(self, mode="train", verbose=False)
+                else:
+                    super().__init__(mode="train", verbose=False)
+
             def load_task_items(self):
                 return [deepcopy(task)]
 
-        self.env = InlineTaskEnv(mode="train", verbose=False)
+            def calculate_reward(self, *args):
+                if not conversation:
+                    return super().calculate_reward(*args)
+                # The shared terminal rubric hook is authoritative, not legacy checklist code.
+                self.checklist_eval = {"count": 0, "avg_result": 0.0, "items": []}
+                return 0.0
+
+        self.env = InlineTaskEnv()
         self.observation, self.info = self.env.reset(seed=seed, task_index=0)
         self.tool_names = {tool["function"]["name"] for tool in self.env.tools}
         self.env_steps = 0
@@ -74,7 +111,15 @@ class NativeSession:
         observation, _, terminated, truncated, info = self.env.step(action)
         return self._step_result(observation, terminated, truncated, info)
 
-    def finish(self, content: str) -> dict:
+    def finish(self, content: str, user_response: str | None = None) -> dict:
+        if self.conversation:
+            # The simulator has already parsed this public reply. Do not parse it twice:
+            # a literal '# Reply:' inside the user's message must remain unchanged.
+            if not isinstance(user_response, str) or not user_response.strip():
+                raise EnvironmentError("A nonempty parsed user reply is required for a conversation step")
+            self.env.user_agent.pending = user_response
+        elif user_response is not None:
+            raise ValueError("A non-conversational task cannot receive a simulated user reply")
         observation, _, terminated, truncated, info = self.env.step({"content": content})
         return self._step_result(observation, terminated, truncated, info)
 
@@ -82,8 +127,11 @@ class NativeSession:
         from omniabench_env.utils.env_util import get_state_info
 
         # The native judge consumes actions/observations, not a full state copy at every step.
-        trajectory = [{k: v for k, v in step.items() if k not in ("state_snapshot", "state_diff")}
+        trajectory = [{k: v for k, v in step.items()
+                       if k != "state_snapshot" and (self.conversation or k != "state_diff")}
                       for step in self.env.trajectory]
+        if self.conversation and trajectory:
+            trajectory[0]["observation"] = {"type": "user", "content": self.initial_user_message}
         return deepcopy({"init_state": self.env.init_state,
                          "final_state": get_state_info(self.env.env_instance),
                          "trajectory": trajectory, "env_steps": self.env_steps})

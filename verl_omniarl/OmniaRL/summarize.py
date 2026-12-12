@@ -9,6 +9,15 @@ from pathlib import Path
 
 def summarize(paths, group_size):
     rows = [json.loads(path.read_text()) for path in paths]
+    result = summarize_rows(rows, group_size)
+    modes = defaultdict(list)
+    for row in rows:
+        modes[row["evidence"].get("interaction_mode", "non_conversation")].append(row)
+    result["by_interaction_mode"] = {mode: summarize_rows(items, group_size) for mode, items in modes.items()}
+    return result
+
+
+def summarize_rows(rows, group_size):
     scored = [row for row in rows if row["status"] == "scored"]
     groups = defaultdict(list)
     for row in scored:
@@ -26,6 +35,11 @@ def summarize(paths, group_size):
         "groups_with_reward_variation": sum(max(scores) > min(scores) for scores in complete),
         "judge_calls": sum(row["grade"]["judge_meta"]["llm_calls"] for row in scored),
         "judge_tokens": sum(row["grade"]["judge_meta"]["total_tokens"] for row in scored),
+        "user_api_calls": sum(row["evidence"].get("user_simulator", {}).get("calls", 0) for row in scored),
+        "user_api_tokens": sum(row["evidence"].get("user_simulator", {}).get("tokens", 0) for row in scored),
+        "mean_tokens": {key: statistics.mean(row["evidence"].get(key, 0) for row in scored) if scored else None
+                        for key in ("model_tokens", "user_tokens", "tool_tokens", "response_tokens")},
+        "mean_user_turns": statistics.mean(row["evidence"].get("user_turns", 0) for row in scored) if scored else None,
     }
 
 

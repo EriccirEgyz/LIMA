@@ -1,4 +1,4 @@
-"""One complete DAG-S task per GRPO prompt; hidden data never enters input_ids."""
+"""One complete Omnia task per GRPO prompt; hidden data never enters input_ids."""
 
 from __future__ import annotations
 
@@ -53,7 +53,7 @@ class DagSDataset(Dataset):
             "raw_prompt": messages,
             "raw_prompt_ids": list(ids),
             "agent_name": "dag_s_agent",
-            "data_source": "omniabench_dag_s",
+            "data_source": "omniabench_dag" if task.get("interaction_mode") == "conversation" else "omniabench_dag_s",
             "reward_model": {"style": "rule", "ground_truth": "rubric_terminal_reward"},
             "extra_info": {"index": str(task["global_id"]), "task_sha256": task_fingerprint(task)},
             "index": str(task["global_id"]),

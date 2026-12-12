@@ -54,6 +54,12 @@ def normalize_task(item: dict) -> dict:
     task["env_item"] = env
     task["env_class_name"] = env["env_class_name"]
     task.setdefault("lang", "en")
+    mode = task.get("interaction_mode", "non_conversation")
+    if mode not in ("non_conversation", "conversation"):
+        raise ValueError(f"Unknown interaction_mode: {mode}")
+    if mode == "conversation":
+        from OmniaRL.user_simulator import validate_initial_user
+        validate_initial_user(task)
     return task
 
 
@@ -83,16 +89,22 @@ def load_tasks(paths) -> list[dict]:
 
 def public_prompt(task: dict) -> tuple[list[dict], list[dict]]:
     load_runtime()
-    from agent.system_prompt_util import non_conversational_system_prompt, non_conversational_system_prompt_en
+    from agent.system_prompt_util import (non_conversational_system_prompt, non_conversational_system_prompt_en,
+                                         conversational_system_prompt, conversational_system_prompt_en)
     from agent.task_solve_agent import _fix_missing_items_in_tools
     from omniabench_env.base_env import OmniaBenchBaseEnv
 
     env = task["env_item"]
     introduction = OmniaBenchBaseEnv.construct_env_introduction(None, env)
-    system = non_conversational_system_prompt_en if task.get("lang") == "en" else non_conversational_system_prompt
+    conversation = task.get("interaction_mode") == "conversation"
+    if conversation:
+        system = conversational_system_prompt_en if task.get("lang") == "en" else conversational_system_prompt
+    else:
+        system = non_conversational_system_prompt_en if task.get("lang") == "en" else non_conversational_system_prompt
     if introduction:
         system += "\n\nThe following is an introduction to the current environment:\n" + introduction
-    messages = [{"role": "system", "content": system}, {"role": "user", "content": task["task"]}]
+    query = task["initial_user_message"] if conversation else task["task"]
+    messages = [{"role": "system", "content": system}, {"role": "user", "content": query}]
     tools = _fix_missing_items_in_tools(deepcopy(env["tools"]))
     return messages, tools
 

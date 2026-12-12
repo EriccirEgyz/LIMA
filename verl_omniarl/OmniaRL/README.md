@@ -1,7 +1,7 @@
-# OmniaRL: DAG-S + rubric reward
+# OmniaRL: 完整对话 / DAG-S + rubric reward
 
 本模块基于官方 verl 提交 `d62da4950573d7a4b7ef2362337952e7ab59e78d`（0.6.1），
-使用 SGLang、FSDP2 和 GRPO 训练完整的 OmniaBench DAG-S 工具任务。
+使用 SGLang、FSDP2 和 GRPO 训练完整的 OmniaBench 工具任务，支持 DAG-S 和带用户模拟器的对话任务。
 
 本机的新仓库是 `LIMA/verl_omniarl/`。原有 `LIMA/verl/`、EnvFactory 复现代码及
 `setup_rl_env_h200_236.sh` 保留原样。共享 `gyz_rl` 的依赖，但新入口通过 `PYTHONPATH`
@@ -20,6 +20,8 @@
 | `env.py`, `env_worker.py` | 复用原生环境；每条 rollout 使用独立进程、随机种子和临时文件目录 |
 | `agent_loop.py` | 经 verl 的当前 SGLang 权重生成；顺序执行工具；保留采样 token 和 loss mask |
 | `reward.py` | 复用原生 rubric 提示与校验，限并发、限重试，输出终局分数 |
+| `user_simulator.py`, `prepare_dialogue.py` | 原生用户提示和 STOP 协议；缓存首轮请求，异步生成后续用户回复 |
+| `sampler.py` | 每批固定对话/非对话配额，保存和恢复混合采样顺序 |
 | `configs/` | 原生 verl 配置扩展；默认只做两次更新的验收任务 |
 | `prepare_data.py`, `preflight.py` | 数据版本记录及不调用模型 API 的检查 |
 | `check_ray.py`, `tests/` | 工作进程源码选择和离线回归检查 |
@@ -126,7 +128,7 @@ assistant 轮数；每次生成最多使用剩余总 token 预算，工具返回
 `MAX_ENV_STEPS` 截断，仍按已有状态正常评分；最后一个允许的步骤若使环境正常结束，保留正常结束状态。
 轨迹审计与 reward 指标新增 `env_steps`；`tool_calls` 仍单独统计工具调用次数，
 `assistant_turns` 和 `num_turns` 不是此预算的计数单位。格式错误仍在提交环境前直接结束轨迹，不增加环境步骤。
-本次仅对齐环境步骤预算，尚未引入多轮用户模拟。
+对话模式下，每次助手文本及其用户回复共同构成一次环境步骤；初始化首轮用户请求不计步。
 
 旧参数 `omniarl.max_tool_calls` 已替换为 `omniarl.max_env_steps`；自定义启动命令或配置需要同步改名。
 新参数必须是正整数，不接受 `null`；旧参数会报错，避免误以为仍按工具调用计数。
@@ -191,15 +193,15 @@ checkpoint 格式不变，恢复后的新 rollout 使用当前配置，默认启
 | 参数 | Qwen3-8B 脚本默认值 |
 | --- | --- |
 | 算法 / 学习率 / KL loss 系数 | GRPO / `1e-6` / `0.001` |
-| 任务 batch / PPO mini-batch / 每题采样数 | `32` / `8` / `8` |
+| 任务 batch / PPO mini-batch / 每题采样数 | `64` / `16` / `8` |
 | 训练采样温度 / rollout TP | `0.7` / `1` |
 | prompt / 总 response 预算 | `16384` / `24576` |
 | 环境步骤上限 | `200`；每个工具调用或提交给环境的文本动作各计 1 步 |
 | 累计工具执行错误上限 | `20`；成功不清零，第 20 次结束当前轨迹 |
 | 单轮生成 / 单条工具返回 / assistant 轮数额外上限 | 均为 `null`，默认关闭 |
 | AgentLoop worker 数 / 每 worker 的 episode 并发上限 | `8` / `null`，默认不额外限流 |
-| SGLang 显存比例 / actor 参数和优化器 offload | `0.6` / 开启 |
-| epochs / 总步数 / 保存间隔 | `10` / 按 epochs 计算 / 每 `20` 步 |
+| SGLang 显存比例 / actor 参数和优化器 offload | `0.7` / 开启 |
+| epochs / 总步数 / 保存间隔 | `10` / 按 epochs 计算 / 每 `1` 步 |
 | 验证 | 未指定 `VAL_FILE` 时关闭 |
 
 `omniarl.envs_per_worker` 为可选资源限制：缺省或 `null` 时沿用 verl 的轨迹调度，
@@ -213,8 +215,8 @@ bash run_qwen3_8b.sh omniarl.envs_per_worker=4 --cfg job --resolve
 
 这些是待做 GPU 验收的起始参数。完整 DAG-S 轨迹需要容纳多次工具调用，
 因此没有照搬旧脚本的 response `8192`；旧 batch `256` 大于目前的200题，
-会使 `drop_last=True` 的训练 loader 为空。当前200题、batch32时每 epoch 有6个完整批次，
-10 epochs 为60次训练迭代；每个 epoch 的8条尾批样本会被丢弃，开启 shuffle 后每轮重排。
+会使 `drop_last=True` 的训练 loader 为空。当前200题、batch64时每 epoch 有3个完整批次，
+10 epochs 为30次训练迭代；每个 epoch 的8条尾批样本会被丢弃，开启 shuffle 后每轮重排。
 该脚本显式覆盖公共 YAML 的“两步验收”上限，按完整 epochs 配置运行。
 
 从 `LIMA/verl_omniarl` 执行，先只检查配置（不需要模型、裁判凭证或 GPU）：
@@ -265,3 +267,107 @@ EnvFactory 的工具、管理器和 trace/state reward 未加入这个新仓库�
 
 无需在共享环境中执行 `pip install -e .`。入口的源码路径检查及 Ray 检查用于防止两个
 同名 verl 版本混用；已安装的依赖版本保持不变。
+
+## 完整对话与混合 RL（2026-12-12）
+
+新入口为 `bash run_qwen3_8b_mixed.sh`，使用 `configs/mixed_grpo.yaml`。
+一次 rollout 覆盖完整任务：助手生成 → 工具执行或用户回复 → 助手继续，直到原生
+`###STOP###` 或预算耗尽。随后对实际状态与整段交互做一次 rubric 评分。
+STOP 只表示停止交互，不表示任务成功；部分完成仍可获得部分分数。
+旧 `run_qwen3_8b.sh` 和 `dag_s_grpo.yaml` 保持原有行为。
+
+### 数据准备
+
+输入必须是包含 `env_class_code`、工具表、初始状态、任务目标及 rubrics 的完整 OmniaBench
+DAG 任务 JSON 数组。仅有任务索引或教师轨迹不能直接使用。当前实现没有下载或选定实际
+对话训练集，也没有自动把已训练过的 route4 宣称为独立验证集。
+
+准备阶段用原生用户提示、persona 和难度规则生成每题首轮请求，保存为
+`initial_user_message`，并保存用户侧的私有初始上下文和哈希。这使同题 GRPO 采样拥有
+相同的公开输入。其后的用户回复由每条 rollout 独立、在线生成；不会预生成整段对话，
+也不会把教师答案放入 actor 的历史。actor 不读取隐藏任务目标、persona、rubrics 或源码。
+
+下列准备命令会调用用户模型 API；本次开发只用可控替身进行了离线验证：
+
+```bash
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+export OMNIARL_USER_MODEL=your-fixed-user-model
+export OMNIARL_USER_BASE_URL=https://your-provider.example/v1
+# 在 shell 中设置 OMNIARL_USER_API_KEY，不写入文件。
+/data/home/chengyushen/envs/gyz_rl/bin/python -B -m OmniaRL.prepare_dialogue \
+  --input /path/to/complete_omnia_dag_tasks.json \
+  --non-conversation-input ../data/rl/dag_s/train.json \
+  --output-dir ../data/rl/omni_mixed
+```
+
+每题成功的首轮请求立即写入 `initial_users.json`，中断后可复用；任务、模型或原生提示发生
+变化会拒绝旧缓存。已有 `train.json` 不会被覆盖。最终输出 `train.json` 和含来源哈希的
+`manifest.json`；默认保留所有合法输入，不按教师成功率筛题，`--limit` 才会显式限量。
+两类输入的 global_id 必须不重复。可用 `--initial-users` 提供事先生成的首轮回复映射
+（JSON 对象，键为字符串 global_id，值为原始回复），从而跳过这些题的准备 API 调用。
+`--difficulty` 接受原生难度配置；未设置时不额外启用原子难度项。
+准备和训练使用相同的用户模型，换模型需要重新准备数据。
+
+### 预算、reward 和异常
+
+| 项目 | 混合入口的初始选择 |
+| --- | --- |
+| 单次助手生成 | 最多 8,192 tokens，包含 thinking 和工具调用，不含用户/工具回复 |
+| 整条 rollout response | 最多 24,576 tokens，合计助手生成、已注入的用户回复、工具返回及模板边界 |
+| 初始 prompt | 最多 16,384 tokens；初始用户请求包含在此处 |
+| 环境步骤 | 200；每个工具调用或助手对用户的一次文本动作计 1 步 |
+| 用户 API | 温度 0，关闭 thinking；不额外指定 max_tokens，沿用原生默认 |
+| 用户重试 | 每条回复最多 5 次请求；单次 120 秒，请求和退避合计 600 秒；每 worker 并发 2 |
+| 终局 reward | 沿用原 rubric 的分值加权通过率，不加格式、长度或对话轮数 bonus |
+
+用户 API 在 rollout worker 中异步执行，工具环境仍是每条轨迹独立的进程；用户等待不占用
+工具 RPC 的 60 秒超时预算。原生用户提示与回复解析保持一致，`###STOP###` 仍由原生
+conversation 环境判断。用户只接收助手的公开文本，不接收 thinking、工具返回或隐藏状态，
+与原生模拟器的信息边界一致。
+
+**格式和工具错误沿用既有 DAG-S 实现**：第一次格式解析失败立即结束该轨迹并评分；
+工具错误累计 20 次才截断，成功不清零；普通业务 `success=false` 不计工具执行错误。
+因此尚未采用原生 agent 的格式纠错重试路径。8K 耗尽且无 EOS 时，不执行不完整动作，
+以 `MAX_TURN_TOKENS` 截断；完整的用户或工具观察无法容纳时，以 `MAX_RESPONSE_TOKENS`
+截断，审计保留观察全文，不给 actor 塞入半条观察。这些截断均按实际进度评分，不强制零分。
+
+用户空回复、截断回复和临时 API 故障共用上述 5 次预算；不可重试的 HTTP 错误立即失败。
+这将原生多层重试合为一个有限预算。用户模拟、工具基础设施或裁判最终失败会使当前批次
+明确报错，不伪造用户回复、不变成零分、不丢弃个别组内样本。
+
+只对 actor 实际采样的 tokens 设置 loss mask=1；用户和工具观察及新一轮模板前缀均为 0。
+历史 assistant tokens 原样保留，不重新编码。对话评分沿用原生 rubric 提示和校验，
+但提供完整公开对话（含首轮用户）、实际步骤与状态变化，避免旧摘要的观察截断丢掉用户约束。
+非对话评分证据格式保持原样。
+
+### 混合、启动和审计
+
+默认 `data.sampler.conversation_fraction=0.5`，每个任务 batch 精确一半对话、一半非对话，
+每题仍生成 8 条完整轨迹。比例必须使 `batch_size * conversation_fraction` 为整数。
+比例作用于任务抽样，不缩放 reward，也不保证两类任务的有效 token 数或梯度贡献相等。
+一个 epoch 的批次数覆盖较大的任务池；较小池循环重排，尾部也通过循环补足，不丢弃尾批。
+采样器保存随机数状态、顺序与游标，恢复时检查任务和配额。
+`conversation_fraction=1` 可只采对话，`0` 可只采非对话。保持 `data.dataloader_num_workers=0`。
+
+混合脚本复用当前 `run_qwen3_8b.sh` 的模型、GPU、batch、优化器等参数，使用独立实验名
+`qwen3_8b_omni_mixed_grpo` 和 `logs/omni_mixed_rl/` 日志目录。实际运行前指定
+`MODEL_PATH`、`CUDA_VISIBLE_DEVICES`、三个 `OMNIARL_JUDGE_*` 和三个 `OMNIARL_USER_*`
+环境变量。以下是后续小规模验收的命令示例，本次没有执行：
+
+```bash
+TRAIN_FILE=../data/rl/omni_mixed/train.json bash run_qwen3_8b_mixed.sh \
+  data.train_batch_size=8 actor_rollout_ref.actor.ppo_mini_batch_size=8 \
+  trainer.total_training_steps=2 trainer.save_freq=1
+```
+
+可沿用 `preflight` 对混合文件做纯 CPU 检查：它用固定 STOP 测试环境终止，不调用用户 API。
+离线测试覆盖多次用户插话、真实 tokenizer/loss mask、工具状态、部分 reward、异常清理、
+混合配额及 StatefulDataLoader 恢复。真实服务的用户行为、judge 一致性、长对话截断率和 GPU
+吞吐仍需另行验收。
+
+轨迹新增 `interaction_mode`、`user_turns`（含初始请求与终局 STOP）、`user_tokens`、
+`tool_tokens`，以及用户模型的 API 调用数/总 token 数/耗时。`user_tokens` 仅统计实际注入
+actor response 的部分（含模板边界）；终局 STOP 只保留在审计，无下一轮生成时不注入。
+`user_api_tokens` 则统计在线用户服务的全部请求/响应消耗，首轮准备消耗不在此统计内。
+`summarize` 同时输出总体和 `by_interaction_mode` 的 reward、终止原因、token 用量及组内差异。
+用户 API 失败发生在评分前，会抛错而没有 scored 审计，不能将此汇总当作完整基础设施错误率。

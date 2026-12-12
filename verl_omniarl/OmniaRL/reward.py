@@ -37,11 +37,21 @@ def judge_messages(evidence: dict) -> list[dict]:
                                   _build_trajectory_summary, _find_last_assistant_response, _safe_json_dumps)
 
     template = RUBRIC_JUDGE_TEMPLATE_EN if evidence["lang"] == "en" else RUBRIC_JUDGE_TEMPLATE
+    summary = _build_trajectory_summary(evidence)
+    if evidence.get("interaction_mode") == "conversation":
+        # Preserve the initial user utterance and full public conversation. Native summaries
+        # omit step zero and truncate observations, which loses dialogue constraints.
+        summary = {
+            "public_dialogue": [{key: message[key] for key in ("role", "content", "tool_calls", "tool_call_id", "name")
+                                 if key in message} for message in evidence["messages"]
+                                if message.get("role") != "system"],
+            "steps": evidence["trajectory"],
+        }
     return [{"role": "user", "content": template.format(
         task=evidence["task_text"], init_state=_safe_json_dumps(evidence["init_state"]),
         final_state=_safe_json_dumps(evidence["final_state"]),
         final_assistant_response=_find_last_assistant_response(evidence["messages"]),
-        trajectory_summary=_safe_json_dumps(_build_trajectory_summary(evidence)),
+        trajectory_summary=_safe_json_dumps(summary),
         rubric_items=_safe_json_dumps(evidence["rubrics"]),
     )}]
 
@@ -123,7 +133,7 @@ async def compute_score(data_source, solution_str, ground_truth, extra_info, *, 
                         timeout=120, attempts=16, total_timeout=1200, concurrency=2, max_tokens=8192,
                         audit_dir=None, **kwargs):
     del solution_str, ground_truth, kwargs
-    if data_source != "omniabench_dag_s":
+    if data_source not in ("omniabench_dag_s", "omniabench_dag"):
         raise ValueError(f"Unexpected reward data source: {data_source}")
     evidence = extra_info.get("omni_evidence")
     if not evidence:
@@ -132,6 +142,8 @@ async def compute_score(data_source, solution_str, ground_truth, extra_info, *, 
                 "global_id", "rollout_id", "task_sha256", "termination_reason"}
     if required - evidence.keys():
         raise JudgeError(f"Missing evidence fields: {sorted(required - evidence.keys())}")
+    if (data_source == "omniabench_dag") != (evidence.get("interaction_mode") == "conversation"):
+        raise JudgeError("Reward data source and interaction mode disagree")
     model = model or os.environ.get("OMNIARL_JUDGE_MODEL")
     base_url = base_url or os.environ.get("OMNIARL_JUDGE_BASE_URL")
     api_key = os.environ.get("OMNIARL_JUDGE_API_KEY")
@@ -183,4 +195,12 @@ async def compute_score(data_source, solution_str, ground_truth, extra_info, *, 
     # Older audit records did not contain this counter; keep them usable without inventing a value.
     if "env_steps" in evidence:
         metrics["env_steps"] = float(evidence["env_steps"])
+    metrics["is_conversation"] = float(evidence.get("interaction_mode") == "conversation")
+    for key in ("user_turns", "user_tokens", "tool_tokens"):
+        if key in evidence:
+            metrics[key] = float(evidence[key])
+    # verl stacks reward metric keys across the entire mixed batch.
+    # Non-conversational episodes make no user API calls, so these values are zero.
+    for key in ("calls", "tokens", "seconds"):
+        metrics[f"user_api_{key}"] = float(evidence.get("user_simulator", {}).get(key, 0))
     return metrics

@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import importlib.metadata
 import json
+from collections import Counter
 from pathlib import Path
 
 from OmniaRL.env import AsyncEnvSession
@@ -22,11 +23,14 @@ async def inspect_environments(tasks, runtime_root: str, concurrency: int):
             try:
                 async with AsyncEnvSession(task, runtime_root, seed=42) as session:
                     before = await session.request("snapshot")
-                    result = await session.request("finish", content="Task Completed")
+                    # Exercise native conversation termination without calling a user API.
+                    response = {"user_response": "###STOP###"} if task.get("interaction_mode") == "conversation" else {}
+                    result = await session.request("finish", content="Task Completed", **response)
                     after = await session.request("snapshot")
                     if not result["terminated"] or before["final_state"] != after["final_state"]:
                         raise RuntimeError("Native final-response termination changed environment state")
-                return {"global_id": str(task["global_id"]), "ok": True}
+                return {"global_id": str(task["global_id"]), "ok": True,
+                        "interaction_mode": task.get("interaction_mode", "non_conversation")}
             except Exception as exc:
                 return {"global_id": str(task["global_id"]), "ok": False,
                         "error": f"{type(exc).__name__}: {exc}"}
@@ -59,6 +63,7 @@ def main():
     context_ok = args.max_prompt_length + args.max_response_length <= model_config.max_position_embeddings
     report = {
         "verl_source": source, "model": str(Path(args.model).resolve()), "task_count": len(tasks),
+        "interaction_counts": dict(Counter(t.get("interaction_mode", "non_conversation") for t in tasks)),
         "env_id_count": len({task["env_id"] for task in tasks}),
         "prompt_tokens": {"min": min(lengths), "median": sorted(lengths)[len(lengths) // 2], "max": max(lengths)},
         "model_context": model_config.max_position_embeddings, "configured_context_ok": context_ok,
