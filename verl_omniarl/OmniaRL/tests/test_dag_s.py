@@ -618,7 +618,7 @@ class RewardTests(unittest.IsolatedAsyncioTestCase):
     async def test_three_504s_can_recover_without_changing_evidence(self):
         request = AsyncMock(side_effect=[self.http_error(504) for _ in range(3)] + [self.valid_response()])
         with patch("OmniaRL.reward.asyncio.sleep", new_callable=AsyncMock) as sleep, \
-                patch("OmniaRL.reward.random.uniform", return_value=1):
+                patch("OmniaRL.runtime.random.uniform", return_value=1):
             grade = await judge_evidence(self.evidence(), request)
         self.assertEqual(grade["avg_result"], 1.0)
         self.assertEqual(grade["judge_meta"]["llm_calls"], 4)
@@ -658,7 +658,7 @@ class RewardTests(unittest.IsolatedAsyncioTestCase):
     async def test_transport_attempts_remain_bounded(self):
         request = AsyncMock(side_effect=self.http_error(504))
         with patch("OmniaRL.reward.asyncio.sleep", new_callable=AsyncMock) as sleep, \
-                patch("OmniaRL.reward.random.uniform", return_value=1):
+                patch("OmniaRL.runtime.random.uniform", return_value=1):
             with self.assertRaisesRegex(JudgeError, "failed after 16 attempts") as caught:
                 await judge_evidence(self.evidence(), request)
         self.assertEqual(request.await_count, 16)
@@ -680,7 +680,7 @@ class RewardTests(unittest.IsolatedAsyncioTestCase):
                 request = AsyncMock(side_effect=response)
                 with patch("OmniaRL.reward.time", SimpleNamespace(monotonic=lambda: clock.now)), \
                         patch("OmniaRL.reward.asyncio.sleep", side_effect=sleep), \
-                        patch("OmniaRL.reward.random.uniform", return_value=1):
+                        patch("OmniaRL.runtime.random.uniform", return_value=1):
                     grade = await judge_evidence(self.evidence(), request)
                 self.assertEqual(request.await_count, 16)
                 self.assertEqual(grade["avg_result"], 1.0)
@@ -712,13 +712,12 @@ class RewardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum(log.get("http_status") == 504 for log in caught.exception.attempt_logs), 8)
 
     async def test_retry_after_seconds_and_http_dates_are_respected(self):
-        import time
-        clock = SimpleNamespace(monotonic=time.monotonic, time=lambda: 0)
+        clock = SimpleNamespace(time=lambda: 0)
         for header, delay in (("45", 45), ("Thu, 01 Jan 1970 00:00:45 GMT", 45),
                               ("malformed", 5), ("NaN", 5), ("-1", 5)):
-            with self.subTest(header=header), patch("OmniaRL.reward.time", clock), \
+            with self.subTest(header=header), patch("OmniaRL.runtime.time", clock), \
                     patch("OmniaRL.reward.asyncio.sleep", new_callable=AsyncMock) as sleep, \
-                    patch("OmniaRL.reward.random.uniform", return_value=1):
+                    patch("OmniaRL.runtime.random.uniform", return_value=1):
                 request = AsyncMock(side_effect=[self.http_error(429, {"Retry-After": header}), self.valid_response()])
                 grade = await judge_evidence(self.evidence(), request)
                 self.assertEqual(grade["avg_result"], 1.0)
@@ -746,7 +745,7 @@ class RewardTests(unittest.IsolatedAsyncioTestCase):
                 with patch("OmniaRL.reward.time", SimpleNamespace(monotonic=lambda: clock.now)), \
                         patch("OmniaRL.reward.asyncio.sleep", side_effect=sleep) as sleeper, \
                         patch("OmniaRL.reward.asyncio.wait_for", wraps=asyncio.wait_for) as wait_for, \
-                        patch("OmniaRL.reward.random.uniform", return_value=1):
+                        patch("OmniaRL.runtime.random.uniform", return_value=1):
                     with self.assertRaisesRegex(JudgeError, "total timeout") as caught:
                         await judge_evidence(self.evidence(), request, timeout=120, total_timeout=50)
                 self.assertEqual([call.kwargs["timeout"] for call in wait_for.await_args_list], [50, 25])

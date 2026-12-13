@@ -148,8 +148,9 @@ omniarl:
     base_url: ${oc.env:OMNIARL_USER_BASE_URL,null}
     temperature: 0.0
     max_tokens: null
+    # Each simulated reply has its own budget, including the first request and backoff.
     timeout: 120
-    total_timeout: 600
-    attempts: 5
+    attempts: 16
+    total_timeout: 1200
     # Per rollout worker; eight workers allow at most sixteen simultaneous user calls.
     concurrency: 2

@@ -6,29 +6,14 @@ import asyncio
 import logging
 import math
 import os
-import random
 import time
-from email.utils import mktime_tz, parsedate_tz
 from pathlib import Path
 from weakref import WeakKeyDictionary
 
-from OmniaRL.runtime import JudgeError, digest, load_runtime, write_json
+from OmniaRL.runtime import JudgeError, digest, load_runtime, retry_after_seconds, retry_delay_seconds, write_json
 
 _LIMITS = WeakKeyDictionary()
 _LOG = logging.getLogger(__name__)
-
-
-def _retry_after_seconds(value) -> float:
-    """Accept Retry-After seconds or an HTTP date; ignore malformed headers."""
-    try:
-        seconds = float(value)
-    except (TypeError, ValueError):
-        try:
-            date = parsedate_tz(value) if value else None
-            seconds = mktime_tz(date) - time.time() if date else 0
-        except (TypeError, ValueError, OverflowError):
-            return 0
-    return max(0, seconds) if math.isfinite(seconds) else 0
 
 
 def judge_messages(evidence: dict) -> list[dict]:
@@ -91,7 +76,7 @@ async def judge_evidence(evidence: dict, request, *, attempts: int = 16, timeout
             if isinstance(exc, APIStatusError) and not (status in (408, 409, 429) or 500 <= status < 600):
                 reason = f"non-retryable HTTP {status}"
                 break
-            retry_after = _retry_after_seconds(headers.get("retry-after"))
+            retry_after = retry_after_seconds(headers.get("retry-after"))
             if retry_after:
                 logs[-1]["retry_after_seconds"] = retry_after
         else:
@@ -110,7 +95,7 @@ async def judge_evidence(evidence: dict, request, *, attempts: int = 16, timeout
                         "prompt_sha256": digest(messages), "attempt_logs": logs}}
         if attempt == attempts:
             break
-        delay = max(retry_after, min(5 * 2 ** (attempt - 1), 60) * random.uniform(0.8, 1.0))
+        delay = retry_delay_seconds(attempt, retry_after)
         if delay >= total_timeout - (time.monotonic() - start):
             reason = "total timeout leaves no time for another retry"
             break

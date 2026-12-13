@@ -9,7 +9,7 @@ import time
 from copy import deepcopy
 from weakref import WeakKeyDictionary
 
-from OmniaRL.runtime import digest, load_runtime
+from OmniaRL.runtime import digest, load_runtime, retry_after_seconds, retry_delay_seconds
 
 _LIMITS = WeakKeyDictionary()
 
@@ -89,8 +89,8 @@ class UserSimulator:
         self.base_url = self.config.get("base_url") or os.environ.get("OMNIARL_USER_BASE_URL")
         self.api_key = os.environ.get("OMNIARL_USER_API_KEY")
         self.timeout = float(self.config.get("timeout", 120))
-        self.total_timeout = float(self.config.get("total_timeout", 600))
-        self.attempts = self.config.get("attempts", 5)
+        self.total_timeout = float(self.config.get("total_timeout", 1200))
+        self.attempts = self.config.get("attempts", 16)
         self.concurrency = self.config.get("concurrency", 2)
         if any(not math.isfinite(v) or v <= 0 for v in (self.timeout, self.total_timeout)):
             raise ValueError("User simulator timeouts must be finite and positive")
@@ -148,13 +148,15 @@ class UserSimulator:
         semaphore = limits.setdefault(self.concurrency, asyncio.Semaphore(self.concurrency))
         async with semaphore:
             start = time.monotonic()
+            calls_before = self.calls
             reason = "attempt limit"
             try:
-                for attempt in range(self.attempts):
+                for attempt in range(1, self.attempts + 1):
                     remaining = self.total_timeout - (time.monotonic() - start)
                     if remaining <= 0:
                         reason = "total timeout"
                         break
+                    retry_after = 0
                     self.calls += 1
                     try:
                         response = await asyncio.wait_for(self._request(messages), min(self.timeout, remaining))
@@ -173,13 +175,18 @@ class UserSimulator:
                             reason += f" HTTP {status}"
                             if status not in (408, 409, 429) and not 500 <= status < 600:
                                 break
-                    delay = min(2 ** attempt, 10)
-                    if attempt + 1 == self.attempts or delay >= self.total_timeout - (time.monotonic() - start):
+                            retry_after = retry_after_seconds(exc.response.headers.get("retry-after"))
+                    if attempt == self.attempts:
+                        break
+                    delay = retry_delay_seconds(attempt, retry_after)
+                    if delay >= self.total_timeout - (time.monotonic() - start):
+                        reason = f"total timeout leaves no time for retry after {reason}"
                         break
                     await asyncio.sleep(delay)
             finally:
                 self.seconds += time.monotonic() - start
-        raise UserSimulatorError(f"User simulation failed ({reason}); model={self.model}, calls={self.calls}")
+        raise UserSimulatorError(f"User simulation failed after {self.calls - calls_before} attempts ({reason}); "
+                                 f"model={self.model}, calls={self.calls}")
 
     async def respond(self, content: str) -> str:
         messages = self.messages + [{"role": "user", "content": "[Agent] " + content}]

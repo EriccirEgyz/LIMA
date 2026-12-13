@@ -102,6 +102,58 @@ class PreparationTests(unittest.IsolatedAsyncioTestCase):
 
 
 class SimulatorTests(unittest.IsolatedAsyncioTestCase):
+    async def test_initial_request_can_recover_on_sixteenth_attempt(self):
+        request = AsyncMock(side_effect=[user_response("###STOP###")] * 15 + [user_response("Help me.")])
+        simulator = UserSimulator([], {"model": "offline-user"}, request=request)
+        with patch("OmniaRL.user_simulator.asyncio.sleep", new_callable=AsyncMock) as sleep, \
+                patch("OmniaRL.runtime.random.uniform", return_value=1):
+            _, public = await simulator.reply([{"role": "user", "content": "Hello"}], initial=True)
+        self.assertEqual(public, "Help me.")
+        self.assertEqual(request.await_count, 16)
+        self.assertEqual([call.args[0] for call in sleep.await_args_list], [5, 10, 20, 40] + [60] * 11)
+
+    async def test_each_reply_gets_a_fresh_budget_shared_by_transport_and_invalid_replies(self):
+        failures = [baseline.RewardTests.http_error(504), user_response("")] * 8
+        request = AsyncMock(side_effect=[user_response("First reply")] + failures + [user_response("Too late")])
+        simulator = UserSimulator.from_task(dialogue_task(), {"model": "offline-user"}, request=request)
+        self.assertEqual(await simulator.respond("First question"), "First reply")
+        history = deepcopy(simulator.messages)
+        with patch("OmniaRL.user_simulator.asyncio.sleep", new_callable=AsyncMock) as sleep:
+            with self.assertRaisesRegex(UserSimulatorError, "16 attempts"):
+                await simulator.respond("Second question")
+        self.assertEqual(request.await_count, 17)
+        self.assertEqual(sleep.await_count, 15)
+        self.assertEqual(simulator.messages, history)
+
+    async def test_retry_after_applies_only_to_the_failed_request(self):
+        error = baseline.RewardTests.http_error(429, {"Retry-After": "45"})
+        request = AsyncMock(side_effect=[error, user_response(""), user_response("Done")])
+        simulator = UserSimulator.from_task(dialogue_task(), {"model": "offline-user"}, request=request)
+        with patch("OmniaRL.user_simulator.asyncio.sleep", new_callable=AsyncMock) as sleep, \
+                patch("OmniaRL.runtime.random.uniform", return_value=1):
+            self.assertEqual(await simulator.respond("Hello"), "Done")
+        self.assertEqual([call.args[0] for call in sleep.await_args_list], [45, 10])
+
+    async def test_retry_after_and_requests_share_total_timeout(self):
+        clock = SimpleNamespace(now=0)
+
+        async def request(messages):
+            clock.now += 10
+            raise baseline.RewardTests.http_error(429, {"Retry-After": "1100"})
+
+        async def sleep(delay):
+            clock.now += delay
+
+        simulator = UserSimulator.from_task(dialogue_task(), {"model": "offline-user"}, request=request)
+        with patch("OmniaRL.user_simulator.time", SimpleNamespace(monotonic=lambda: clock.now)), \
+                patch("OmniaRL.user_simulator.asyncio.sleep", side_effect=sleep) as sleeper, \
+                patch("OmniaRL.user_simulator.asyncio.wait_for", wraps=asyncio.wait_for) as wait_for:
+            with self.assertRaisesRegex(UserSimulatorError, "total timeout"):
+                await simulator.respond("Hello")
+        self.assertEqual([call.args[1] for call in wait_for.await_args_list], [120, 90])
+        sleeper.assert_awaited_once_with(1100)
+        self.assertEqual(clock.now, 1120)
+
     async def test_independent_histories_and_commit_only_valid_response(self):
         seen = []
         async def request(messages):
@@ -471,6 +523,8 @@ class SamplerTests(unittest.TestCase):
             self.assertEqual(config.data.max_response_length, 24576)
             self.assertEqual(config.omniarl.max_env_steps, 200)
             self.assertEqual(config.omniarl.max_tool_errors, 20)
+            user = config.omniarl.user
+            self.assertEqual((user.attempts, user.timeout, user.total_timeout), (16, 120, 1200))
             self.assertIsInstance(create_rl_sampler(config.data, IndexedTasks()), MixedTaskSampler)
             original = compose(config_name="dag_s_grpo")
             self.assertIsNone(original.omniarl.max_new_tokens_per_turn)

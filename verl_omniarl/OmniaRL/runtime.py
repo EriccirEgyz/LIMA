@@ -1,11 +1,15 @@
-"""Locate the native OmniaBench runtime without installing another verl."""
+"""Shared OmniaBench runtime, API retry helpers and evidence serialization."""
 
 from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
+import random
 import sys
+import time
+from email.utils import mktime_tz, parsedate_tz
 from pathlib import Path
 
 
@@ -15,6 +19,25 @@ class JudgeError(RuntimeError):
     def __init__(self, message, attempt_logs=None):
         super().__init__(message)
         self.attempt_logs = attempt_logs or []
+
+
+def retry_after_seconds(value) -> float:
+    """Accept Retry-After seconds or an HTTP date; ignore malformed headers."""
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        try:
+            date = parsedate_tz(value) if value else None
+            seconds = mktime_tz(date) - time.time() if date else 0
+        except (TypeError, ValueError, OverflowError):
+            return 0
+    return max(0, seconds) if math.isfinite(seconds) else 0
+
+
+def retry_delay_seconds(attempt: int, retry_after: float) -> float:
+    """Back off after a failed request (numbered from 1), respecting the server's minimum wait."""
+    backoff = min(5 * 2 ** (attempt - 1), 60) * random.uniform(0.8, 1.0)
+    return max(retry_after, backoff)
 
 
 def runtime_path() -> Path:
