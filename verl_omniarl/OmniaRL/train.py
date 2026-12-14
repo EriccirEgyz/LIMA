@@ -62,17 +62,17 @@ def validate_training(config):
                          max_samples=int(config.data.get("train_max_samples", -1)))
     validate_dialogue(dataset.tasks, config.omniarl)
     batch = int(config.data.get("gen_batch_size") or config.data.train_batch_size)
-    if (config.data.get("sampler") or {}).get("class_name") == "MixedTaskSampler":
-        from OmniaRL.sampler import MixedTaskSampler
-
-        sampler = MixedTaskSampler(dataset, config.data)
-        print(f"Mixed task quota per batch: non_conversation={sampler.quotas[0]}, "
-              f"conversation={sampler.quotas[1]}; batches per epoch={sampler.batches}", flush=True)
-    elif len(dataset) < batch:
+    if batch < 1:
+        raise ValueError("Task batch size must be positive")
+    if len(dataset) < batch:
         raise ValueError(f"Only {len(dataset)} tasks for batch_size={batch}; drop_last would empty the loader")
     mini_batch = int(config.actor_rollout_ref.actor.ppo_mini_batch_size)
     if batch % mini_batch:
         raise ValueError("Task batch size must be divisible by ppo_mini_batch_size")
+    conversation = sum(t.get("interaction_mode") == "conversation" for t in dataset.tasks)
+    batches, dropped = divmod(len(dataset), batch)
+    print(f"Training pool: non_conversation={len(dataset) - conversation}, conversation={conversation}, "
+          f"batches per epoch={batches}, tasks dropped per epoch={dropped}", flush=True)
     print(f"OmniaRL source: {source}; {len(dataset)} tasks; context={context}; "
           f"n={config.actor_rollout_ref.rollout.n}", flush=True)
 

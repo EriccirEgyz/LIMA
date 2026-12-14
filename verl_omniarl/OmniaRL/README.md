@@ -21,7 +21,6 @@
 | `agent_loop.py` | 经 verl 的当前 SGLang 权重生成；顺序执行工具；保留采样 token 和 loss mask |
 | `reward.py` | 复用原生 rubric 提示与校验，限并发、限重试，输出终局分数 |
 | `user_simulator.py`, `prepare_dialogue.py` | 原生用户提示和 STOP 协议；缓存首轮请求，异步生成后续用户回复 |
-| `sampler.py` | 每批固定对话/非对话配额，保存和恢复混合采样顺序 |
 | `configs/` | 原生 verl 配置扩展；默认只做两次更新的验收任务 |
 | `prepare_data.py`, `preflight.py` | 数据版本记录及不调用模型 API 的检查 |
 | `check_ray.py`, `tests/` | 工作进程源码选择和离线回归检查 |
@@ -268,7 +267,7 @@ EnvFactory 的工具、管理器和 trace/state reward 未加入这个新仓库�
 无需在共享环境中执行 `pip install -e .`。入口的源码路径检查及 Ray 检查用于防止两个
 同名 verl 版本混用；已安装的依赖版本保持不变。
 
-## 完整对话与混合 RL（2026-12-12）
+## 完整对话与混合 RL
 
 新入口为 `bash run_qwen3_8b_mixed.sh`，使用 `configs/mixed_grpo.yaml`。
 一次 rollout 覆盖完整任务：助手生成 → 工具执行或用户回复 → 助手继续，直到原生
@@ -279,25 +278,28 @@ STOP 只表示停止交互，不表示任务成功；部分完成仍可获得部
 ### 数据准备
 
 输入必须是包含 `env_class_code`、工具表、初始状态、任务目标及 rubrics 的完整 OmniaBench
-DAG 任务 JSON 数组。仅有任务索引或教师轨迹不能直接使用。当前实现没有下载或选定实际
-对话训练集，也没有自动把已训练过的 route4 宣称为独立验证集。
+DAG 任务 JSON 数组。仅有任务索引或教师轨迹不能直接使用。用
+[`mix_rl_by_task.py --split-dir`](../../src/select/README.md#rl-按完整任务混合)
+在生成首句前确定两类任务的题数。默认题集保留 Route4 的 200 题，从 Route1 的 354 题中
+按 seed 42 无放回抽取 67 题。两条路线均用于训练，独立评测应排除这两条路线。
 
 准备阶段用原生用户提示、persona 和难度规则生成每题首轮请求，保存为
 `initial_user_message`，并保存用户侧的私有初始上下文和哈希。这使同题 GRPO 采样拥有
 相同的公开输入。其后的用户回复由每条 rollout 独立、在线生成；不会预生成整段对话，
 也不会把教师答案放入 actor 的历史。actor 不读取隐藏任务目标、persona、rubrics 或源码。
 
-下列准备命令会调用用户模型 API；本次开发只用可控替身进行了离线验证：
+从 `LIMA/verl_omniarl` 执行下列准备命令。缺少缓存的首句会调用用户模型 API。
 
 ```bash
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 export OMNIARL_USER_MODEL=your-fixed-user-model
 export OMNIARL_USER_BASE_URL=https://your-provider.example/v1
 # 在 shell 中设置 OMNIARL_USER_API_KEY，不写入文件。
+pool=../data/rl/omni_mixed/dag_s200_route1_67_seed42
 /data/home/chengyushen/envs/gyz_rl/bin/python -B -m OmniaRL.prepare_dialogue \
-  --input /path/to/complete_omnia_dag_tasks.json \
-  --non-conversation-input ../data/rl/dag_s/train.json \
-  --output-dir ../data/rl/omni_mixed
+  --input "$pool/conversation.json" \
+  --non-conversation-input "$pool/non_conversation.json" \
+  --output-dir "$pool"
 ```
 
 每题成功的首轮请求立即写入 `initial_users.json`，中断后可复用；任务、模型或原生提示发生
@@ -346,27 +348,34 @@ conversation 环境判断。用户只接收助手的公开文本，不接收 thi
 
 ### 混合、启动和审计
 
-默认 `data.sampler.conversation_fraction=0.5`，每个任务 batch 精确一半对话、一半非对话，
-每题仍生成 8 条完整轨迹。比例必须使 `batch_size * conversation_fraction` 为整数。
-比例作用于任务抽样，不缩放 reward，也不保证两类任务的有效 token 数或梯度贡献相等。
-一个 epoch 的批次数覆盖较大的任务池；较小池循环重排，尾部也通过循环补足，不丢弃尾批。
-采样器保存随机数状态、顺序与游标，恢复时检查任务和配额。
-`conversation_fraction=1` 可只采对话，`0` 可只采非对话。保持 `data.dataloader_num_workers=0`。
+单轮与多轮在 `train.json` 中的题数决定整体配比。与 DAG-S 一样，verl 在
+`data.shuffle=true` 时使用 PyTorch `RandomSampler`，每个 epoch 对整个题集重新打乱，
+无放回地取完整批次。各批的两类题数会浮动。每题仍生成 8 条完整轨迹，reward 权重不变。
+选题 seed 只决定入选的题目。训练打乱顺序可通过 `data.seed` 指定。
 
-混合脚本复用当前 `run_qwen3_8b.sh` 的模型、GPU、batch、优化器等参数，使用独立实验名
-`qwen3_8b_omni_mixed_grpo` 和 `logs/omni_mixed_rl/` 日志目录。实际运行前指定
-`MODEL_PATH`、`CUDA_VISIBLE_DEVICES`、三个 `OMNIARL_JUDGE_*` 和三个 `OMNIARL_USER_*`
-环境变量。以下是后续小规模验收的命令示例，本次没有执行：
+训练加载器保留 `drop_last=True`。当 267 题都通过 prompt 长度检查，batch 为 64 时，
+每轮取 4 批共 256 题，丢弃当轮末尾的 11 题。默认 10 个 epoch 共 40 步。
+实际可用题数、批次数和尾部题数以启动检查输出为准。若可用题数不足一批，启动检查会报错。
+
+续训沿用 verl 的 `StatefulDataLoader`。本机离线测试中，第一轮中途恢复后的批次顺序一致。
+后续轮次中途恢复时，加载器能恢复已完成的批次数，但原生采样器没有保存跨轮的随机数状态，
+剩余题目可能与中断前已使用的题目重叠。请勿沿用旧配额采样器的断点。更换题集或采样方式时，
+同步更新 `TRAIN_FILE` 和 `EXPERIMENT_NAME`，避免自动续训其他实验。
+
+混合脚本默认从 3:1 SFT 的 `checkpoint-11` 开始，实验名为
+`qwen3_8b_dag_s95_spbench32_sft_32k_rl_mixed_3to1`，日志写入 `logs/omni_mixed_rl/`。
+实际运行前核对 `MODEL_PATH` 和 `CUDA_VISIBLE_DEVICES`，设置三个 `OMNIARL_JUDGE_*`
+和三个 `OMNIARL_USER_*` 环境变量。可用独立实验名做两步验收。
 
 ```bash
-TRAIN_FILE=../data/rl/omni_mixed/train.json bash run_qwen3_8b_mixed.sh \
+EXPERIMENT_NAME=omni_mixed_3to1_smoke bash run_qwen3_8b_mixed.sh \
   data.train_batch_size=8 actor_rollout_ref.actor.ppo_mini_batch_size=8 \
   trainer.total_training_steps=2 trainer.save_freq=1
 ```
 
 可沿用 `preflight` 对混合文件做纯 CPU 检查：它用固定 STOP 测试环境终止，不调用用户 API。
 离线测试覆盖多次用户插话、真实 tokenizer/loss mask、工具状态、部分 reward、异常清理、
-混合配额及 StatefulDataLoader 恢复。真实服务的用户行为、judge 一致性、长对话截断率和 GPU
+无放回打乱、丢尾及 StatefulDataLoader 恢复。真实服务的用户行为、judge 一致性、长对话截断率和 GPU
 吞吐仍需另行验收。
 
 轨迹新增 `interaction_mode`、`user_turns`（含初始请求与终局 STOP）、`user_tokens`、

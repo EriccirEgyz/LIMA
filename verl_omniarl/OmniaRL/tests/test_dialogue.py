@@ -20,7 +20,6 @@ from OmniaRL.env import AsyncEnvSession, EnvironmentError
 from OmniaRL.prepare_dialogue import prepare
 from OmniaRL.reward import compute_score, judge_messages
 from OmniaRL.runtime import write_json
-from OmniaRL.sampler import MixedTaskSampler
 from OmniaRL.tasks import load_tasks, normalize_task, public_prompt
 from OmniaRL.tests import test_dag_s as baseline
 from OmniaRL.user_simulator import (
@@ -451,89 +450,112 @@ class DialogueRolloutTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(torch.all(advantages[i + 1][mask[i + 1]] < 0))
 
 
-class IndexedTasks:
-    def __init__(self, non_conversation=5, conversation=3):
-        self.tasks = [{"global_id": i, "interaction_mode": "non_conversation" if i < non_conversation else "conversation"}
-                      for i in range(non_conversation + conversation)]
-    def __len__(self):
-        return len(self.tasks)
-    def __getitem__(self, index):
-        return index
-
-
 class SamplerTests(unittest.TestCase):
-    def settings(self, fraction=0.5):
-        return OmegaConf.create({"train_batch_size": 4, "seed": 42, "sampler": {"conversation_fraction": fraction}})
-
-    def test_exact_batch_quotas_coverage_and_reproducibility(self):
-        dataset = IndexedTasks()
-        sampler = MixedTaskSampler(dataset, self.settings())
-        sequence = list(sampler)
-        self.assertEqual(len(sequence), 12)
-        self.assertEqual(set(sequence), set(range(len(dataset))))
-        self.assertEqual(sequence, list(MixedTaskSampler(dataset, self.settings())))
-        for start in range(0, len(sequence), 4):
-            self.assertEqual(sum(index >= 5 for index in sequence[start:start + 4]), 2)
-        self.assertNotEqual(sequence, list(sampler))
-
-    def test_stateful_dataloader_resume_matches_uninterrupted_next_epoch(self):
-        from torchdata.stateful_dataloader import StatefulDataLoader
-
-        dataset = IndexedTasks()
-        def loader():
-            return StatefulDataLoader(dataset, batch_size=4, sampler=MixedTaskSampler(dataset, self.settings()), num_workers=0)
-        first = loader()
-        iterator = iter(first)
-        next(iterator)
-        state = deepcopy(first.state_dict())
-        remaining = [batch.tolist() for batch in iterator]
-        following = [batch.tolist() for batch in first]
-        resumed = loader()
-        resumed.load_state_dict(state)
-        self.assertEqual([batch.tolist() for batch in resumed], remaining)
-        self.assertEqual([batch.tolist() for batch in resumed], following)
-
-    def test_invalid_mixtures_and_changed_resume_are_rejected(self):
-        for fraction in (-0.1, 1.1, 0.3):
-            with self.assertRaises(ValueError):
-                MixedTaskSampler(IndexedTasks(), self.settings(fraction))
-        with self.assertRaises(ValueError):
-            MixedTaskSampler(IndexedTasks(conversation=0), self.settings())
-        original = MixedTaskSampler(IndexedTasks(), self.settings())
-        next(iter(original))
-        changed = MixedTaskSampler(IndexedTasks(), self.settings(0.25))
-        with self.assertRaises(ValueError):
-            changed.load_state_dict(original.state_dict())
-        self.assertEqual(set(MixedTaskSampler(IndexedTasks(), self.settings(1))), {5, 6, 7})
-
-    def test_mixed_hydra_config_is_loadable_by_verl(self):
+    def setUp(self):
         from hydra import compose, initialize_config_dir
-        from verl.trainer.main_ppo import create_rl_sampler
-        from verl.utils.config import validate_config
 
         repo = Path(__file__).resolve().parents[2]
         values = {"OMNIARL_REPO_ROOT": str(repo), "OMNIARL_TRAIN_FILE": "/unused/tasks.json",
                   "OMNIARL_LOG_ROOT": "/unused/logs", "OMNIARL_CACHE_ROOT": "/unused/cache",
                   "OMNIARL_RAY_ROOT": "/unused/ray", "OMNIABENCH_EVALUATION_ROOT": "/unused/evaluation",
                   "PYTHONPATH": str(repo), "NGPUS_PER_NODE": "1"}
-        with patch.dict(os.environ, values), initialize_config_dir(version_base=None, config_dir=str(repo / "OmniaRL/configs")):
-            config = compose(config_name="mixed_grpo")
-            validate_config(config, use_reference_policy=True, use_critic=False)
-            self.assertEqual(config.omniarl.max_new_tokens_per_turn, 8192)
-            self.assertEqual(config.data.max_response_length, 24576)
-            self.assertEqual(config.omniarl.max_env_steps, 200)
-            self.assertEqual(config.omniarl.max_tool_errors, 20)
-            user = config.omniarl.user
-            self.assertEqual((user.attempts, user.timeout, user.total_timeout), (16, 120, 1200))
-            self.assertIsInstance(create_rl_sampler(config.data, IndexedTasks()), MixedTaskSampler)
-            original = compose(config_name="dag_s_grpo")
-            self.assertIsNone(original.omniarl.max_new_tokens_per_turn)
-            # Hydra requires separate primary files; keep their common training settings equal.
-            config.data.sampler = original.data.sampler
-            config.omniarl.max_new_tokens_per_turn = None
-            del config.omniarl.user
-            config.trainer.experiment_name = original.trainer.experiment_name
-            self.assertEqual(OmegaConf.to_container(config, resolve=False), OmegaConf.to_container(original, resolve=False))
+        env = patch.dict(os.environ, values)
+        env.start()
+        self.addCleanup(env.stop)
+        with initialize_config_dir(version_base=None, config_dir=str(repo / "OmniaRL/configs")):
+            self.config = compose(config_name="mixed_grpo")
+            self.original = compose(config_name="dag_s_grpo")
+
+    def training_loader(self):
+        from verl.trainer.ppo.ray_trainer import RayPPOTrainer
+
+        # Use the real verl loader and step calculation without starting Ray.
+        config = deepcopy(self.config)
+        config.data.train_batch_size = 64
+        config.data.seed = 42
+        config.trainer.total_epochs = 10
+        config.trainer.total_training_steps = None
+        trainer = SimpleNamespace(config=config)
+        dataset = range(267)  # prepare_dialogue places the 67 conversational tasks first.
+        RayPPOTrainer._create_dataloader(trainer, dataset, dataset, collate_fn=list, train_sampler=None)
+        self.assertEqual(trainer.total_training_steps, 40)
+        return trainer.train_dataloader
+
+    def test_native_shuffle_uses_each_task_at_most_once_and_drops_tail(self):
+        loader = self.training_loader()
+        self.assertIsInstance(loader.sampler, torch.utils.data.RandomSampler)
+        self.assertFalse(loader.sampler.replacement)
+        self.assertTrue(loader.drop_last)
+        first, second = list(loader), list(loader)
+        self.assertEqual(first, list(self.training_loader()))
+        omitted = []
+        for batches in (first, second):
+            self.assertEqual([len(batch) for batch in batches], [64] * 4)
+            seen = {index for batch in batches for index in batch}
+            self.assertEqual(len(seen), 256)
+            omitted.append(set(range(267)) - seen)
+            self.assertEqual(len(omitted[-1]), 11)
+        self.assertNotEqual(omitted[0], omitted[1])
+        self.assertGreater(len({sum(i < 67 for i in batch) for batch in first}), 1)
+
+    def test_resume_from_first_epoch_matches_remaining_batches_and_next_epoch(self):
+        first = self.training_loader()
+        iterator = iter(first)
+        next(iterator)
+        state = deepcopy(first.state_dict())
+        remaining = list(iterator)
+        following = list(first)
+        resumed = self.training_loader()
+        resumed.load_state_dict(state)
+        self.assertEqual(list(resumed), remaining)
+        self.assertEqual(list(resumed), following)
+
+    def test_later_epoch_resume_keeps_the_batch_cursor(self):
+        loader = self.training_loader()
+        list(loader)
+        iterator = iter(loader)
+        next(iterator)
+        next(iterator)
+        resumed = self.training_loader()
+        resumed.load_state_dict(deepcopy(loader.state_dict()))
+        # The upstream RandomSampler does not checkpoint its generator across epochs.
+        self.assertEqual([len(batch) for batch in resumed], [64, 64])
+
+    def test_preflight_rejects_a_pool_smaller_than_one_batch(self):
+        from OmniaRL.train import validate_training
+
+        config = self.config
+        config.actor_rollout_ref.model.path = str(Path(__file__).parent)
+        config.data.train_batch_size = 64
+        env = {"OMNIARL_JUDGE_MODEL": "offline", "OMNIARL_JUDGE_BASE_URL": "unused",
+               "OMNIARL_JUDGE_API_KEY": "unused", "CUDA_VISIBLE_DEVICES": "0"}
+        with patch.dict(os.environ, env), patch("transformers.AutoConfig.from_pretrained") as model, \
+                patch("transformers.AutoTokenizer.from_pretrained"), patch("OmniaRL.dataset.DagSDataset") as dataset:
+            model.return_value.max_position_embeddings = 65536
+            dataset.return_value.tasks = [{}] * 63
+            dataset.return_value.__len__.return_value = 63
+            with self.assertRaisesRegex(ValueError, "drop_last would empty the loader"):
+                validate_training(config)
+
+    def test_mixed_hydra_config_is_loadable_by_verl(self):
+        from verl.utils.config import validate_config
+
+        config, original = self.config, self.original
+        validate_config(config, use_reference_policy=True, use_critic=False)
+        self.assertTrue(config.data.shuffle)
+        self.assertIsNone(config.data.sampler.class_path)
+        self.assertEqual(config.omniarl.max_new_tokens_per_turn, 8192)
+        self.assertEqual(config.data.max_response_length, 24576)
+        self.assertEqual(config.omniarl.max_env_steps, 200)
+        self.assertEqual(config.omniarl.max_tool_errors, 20)
+        user = config.omniarl.user
+        self.assertEqual((user.attempts, user.timeout, user.total_timeout), (16, 120, 1200))
+        self.assertIsNone(original.omniarl.max_new_tokens_per_turn)
+        # Both entry points now share the entire data configuration.
+        config.omniarl.max_new_tokens_per_turn = None
+        del config.omniarl.user
+        config.trainer.experiment_name = original.trainer.experiment_name
+        self.assertEqual(OmegaConf.to_container(config, resolve=False), OmegaConf.to_container(original, resolve=False))
 
 
 if __name__ == "__main__":

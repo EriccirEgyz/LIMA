@@ -114,12 +114,12 @@ python -B -m unittest discover -s src/select -p 'test_mix_sft_by_trajectory.py' 
 
 `mix_rl_by_task.py` 在生成首轮用户请求之前固定题目。每个 `global_id` 算一道题，保留完整环境、任务目标、初始状态、工具、persona 和 rubrics。只依赖 Python 标准库，不执行环境、不调用模型、不启动训练。
 
-在 LIMA 根目录可先预览选题。下面的 200 + 200 只用于演示接口。
+在 LIMA 根目录可预览当前约 3:1 的题集，保留 200 道 Route4，抽取 67 道 Route1。
 
 ```bash
 python3 -B src/select/mix_rl_by_task.py \
   --source data/rl/dag_s/train.json 200 \
-  --source data/rl/route1/route1_ready.json 200 \
+  --source data/rl/route1/route1_ready.json 67 \
   --seed 42 --dry-run
 ```
 
@@ -140,7 +140,7 @@ python3 -B src/select/mix_rl_by_task.py \
 
 若下一步需要准备混合训练数据，直接用 `--split-dir`，将 `conversation.json` 传给 `OmniaRL.prepare_dialogue --input`，将 `non_conversation.json` 传给 `--non-conversation-input`。只有多轮题需要生成首句。准备过程可能调用用户模型，见 [OmniaRL 数据准备](../../verl_omniarl/OmniaRL/README.md#数据准备)。用准备后的 `train.json` 训练。
 
-**选题配额与训练采样是两个独立设置。** 当前 mixed 入口仍按 `CONVERSATION_FRACTION` 分配每批题数，循环补足。例如选 200 + 200 题、batch 64、对话占比 0.5 时，每个 epoch 有 7 批，每类抽 224 次，各重复 24 次。工具不会修改该行为。
+**训练配比由准备好的题集决定。** mixed 入口用 verl 默认的随机采样器，每个 epoch 打乱全体任务，无放回地取完整批次。每批单轮、多轮题数随打乱结果浮动。若全部 267 题通过训练时的长度检查，batch 64 每轮使用 256 题，剩余 11 题随该轮顺序丢弃。选题用的 `--seed` 与训练时的 `data.seed` 相互独立。
 
 离线测试使用临时合成任务。
 

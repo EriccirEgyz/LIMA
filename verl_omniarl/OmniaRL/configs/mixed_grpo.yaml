@@ -12,10 +12,8 @@ defaults:
   - _self_
 
 data:
-  sampler:
-    class_path: pkg://OmniaRL.sampler
-    class_name: MixedTaskSampler
-    conversation_fraction: 0.5
+  # The prepared dataset determines the mix. Use verl's default RandomSampler.
+  shuffle: true
   train_files:
     - ${oc.env:OMNIARL_TRAIN_FILE}
   # Required by this verl version. Validation is explicitly disabled below.
