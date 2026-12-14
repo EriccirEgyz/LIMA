@@ -1,8 +1,13 @@
-# SFT 数据筛选与轨迹配比
+# SFT 与 RL 数据筛选
+
+- [SFT 按轨迹混合](#sft-按轨迹混合)
+- [RL 按完整任务混合](#rl-按完整任务混合)
+
+## SFT 按轨迹混合
 
 `mix_sft_by_trajectory.py` 按各来源的**轨迹数量**抽样，合并已经转换好的 Alpaca SFT 数据。只依赖 Python 标准库，不加载模型或 tokenizer。
 
-## 处理顺序
+### 处理顺序
 
 1. 用 `src/traj/rollout_to_sft.py` 转换原始 rollout，完成现有轨迹筛选和目标轮 HIDE 等处理。
 2. 如果实验需要完整样本长度筛选，用 `src/select/filter_sft_by_length.py` 分别处理各来源。
@@ -12,7 +17,7 @@
 
 这里“一条轨迹全部选中”指纳入这条原始轨迹**在输入 SFT 文件中仍然存在的全部有效切片**，不要求把长轨迹拼成一个训练样本。被长度筛选删去全部切片的轨迹不可用；只删掉部分切片的轨迹仍算一条。先统一各来源的清洗/长度策略，再抽样，才能保证最终轨迹配比；混合后进一步过滤可能改变配比。
 
-## 命令行接口
+### 命令行接口
 
 在 LIMA 根目录运行，或使用绝对路径。所有相对路径相对于当前工作目录。
 
@@ -45,7 +50,7 @@ dag_s_sft_v3: 请求 60 条，清洗后可用 55 条，缺 5 条
 
 轨迹 1:1 不等于切片或训练 token 1:1。本程序报告轨迹与切片占比，不将字符数伪装成 token 数，也不估计实际 loss 权重。
 
-## 输入与分组约定
+### 输入与分组约定
 
 输入是现有转换器输出的 JSON 数组，包含 `instruction`、`input`、`output`、`system` 字符串及 `history` 字符串对列表。每个输入必须有同名相邻文件，例如：
 
@@ -64,7 +69,7 @@ dag_s_sft_v3.manifest.jsonl
 
 不同转换版本若来自同一原始轨迹，其身份相同，不能在混合中重复计数。重叠检查不通过时应先明确互斥候选池，不会自动重抽而悄悄改变抽样分布。它不做语义去重，也不能识别所有被改写原始来源标识的重复轨迹。
 
-## 抽样与输出顺序
+### 抽样与输出顺序
 
 每个来源分别初始化 `random.Random(seed)`，对可用轨迹索引生成随机排列，再取 COUNT 条。各来源不共享随机数状态，文件名和路径都不参与 seed。在相同 Python 版本、输入内容与顺序下：
 
@@ -79,7 +84,7 @@ dag_s_sft_v3.manifest.jsonl
 
 程序逐条读取并检查所有输入样本，只在内存中保留入选切片；内存用量随选中数据规模增长。抽取全部数据时仍需能容纳全部选中切片的内存。
 
-## 输出
+### 输出
 
 假设 `--out .../mix.json`，生成：
 
@@ -97,10 +102,48 @@ dag_s_sft_v3.manifest.jsonl
 
 生成混合文件不会自动注册 LLaMA-Factory 数据集、修改训练 YAML 或启动训练。
 
-## 验证
+### 验证
 
 ```bash
 python -B -m unittest discover -s src/select -p 'test_mix_sft_by_trajectory.py' -v
 ```
 
 测试使用临时合成数据，覆盖轨迹配额、全切片保留、可复现抽样、数量不足、错误 manifest、重复来源/轨迹、流式 JSON、dry-run、覆盖保护、异常清理及现有长度筛选器的 manifest 兼容性。
+
+## RL 按完整任务混合
+
+`mix_rl_by_task.py` 在生成首轮用户请求之前固定题目。每个 `global_id` 算一道题，保留完整环境、任务目标、初始状态、工具、persona 和 rubrics。只依赖 Python 标准库，不执行环境、不调用模型、不启动训练。
+
+在 LIMA 根目录可先预览选题。下面的 200 + 200 只用于演示接口。
+
+```bash
+python3 -B src/select/mix_rl_by_task.py \
+  --source data/rl/dag_s/train.json 200 \
+  --source data/rl/route1/route1_ready.json 200 \
+  --seed 42 --dry-run
+```
+
+- 每个 `--source TASK_JSON COUNT` 指定一份完整任务数组和正整数题数。可以只传一份。用仓库中的 `OmniaBench/evaluation/data/task_domain_map.json` 逐题匹配 Route4（单轮）与 Route1（多轮）。不靠文件名判断模式。请使用准备首句前的源文件。
+- 检查全部候选任务的基本结构。来源重复、池内或跨池 `global_id` 重复、未知 ID、缺少环境或配额不足时退出，不补抽。该检查不替代 OmniaRL 的环境和 prompt 长度验证。
+- 每个来源独立用 `random.Random(seed)` 打乱索引并取前 COUNT 个，默认 seed 为 42。输入内容和顺序固定时，增加配额会保留先前选中的题，改文件名、调整其他来源的配额也不会改变该来源的入选集合。每种模式内先按来源参数顺序，再按源文件原序排列。
+
+### 输出与首句准备
+
+`--dry-run` 只打印统计，不写文件。确定配额后可将它替换为下列参数之一。
+
+| 参数 | 输出与用途 |
+| --- | --- |
+| `--out path/to/tasks.json` | 保存含 `non_conversation` 和 `conversation` 两个数组的 JSON 对象，以及 `tasks.mixture.json`。分组对象用于冻结与核查题集，不能直接当作 `TRAIN_FILE`。 |
+| `--split-dir path/to/selected` | 用相同规则抽取，分别保存非空的 `non_conversation.json`、`conversation.json` 和统计文件 `mixture.json`。适合接现有的 `OmniaRL.prepare_dialogue`。 |
+
+两种方式的统计文件都记录 seed、来源与输出文件的 SHA-256、各类题数、选中题的 `global_id` 和从 0 开始的来源及分组索引。已有输出不会被覆盖。
+
+若下一步需要准备混合训练数据，直接用 `--split-dir`，将 `conversation.json` 传给 `OmniaRL.prepare_dialogue --input`，将 `non_conversation.json` 传给 `--non-conversation-input`。只有多轮题需要生成首句。准备过程可能调用用户模型，见 [OmniaRL 数据准备](../../verl_omniarl/OmniaRL/README.md#数据准备)。用准备后的 `train.json` 训练。
+
+**选题配额与训练采样是两个独立设置。** 当前 mixed 入口仍按 `CONVERSATION_FRACTION` 分配每批题数，循环补足。例如选 200 + 200 题、batch 64、对话占比 0.5 时，每个 epoch 有 7 批，每类抽 224 次，各重复 24 次。工具不会修改该行为。
+
+离线测试使用临时合成任务。
+
+```bash
+python3 -B -m unittest discover -s src/select -p 'test_mix_rl_by_task.py' -v
+```
