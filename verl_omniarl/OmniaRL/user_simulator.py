@@ -88,8 +88,8 @@ class UserSimulator:
         self.model = self.config.get("model") or os.environ.get("OMNIARL_USER_MODEL")
         self.base_url = self.config.get("base_url") or os.environ.get("OMNIARL_USER_BASE_URL")
         self.api_key = os.environ.get("OMNIARL_USER_API_KEY")
-        self.timeout = float(self.config.get("timeout", 120))
-        self.total_timeout = float(self.config.get("total_timeout", 1200))
+        self.timeout = float(self.config.get("timeout", 180))
+        self.total_timeout = float(self.config.get("total_timeout", 2400))
         self.attempts = self.config.get("attempts", 16)
         self.concurrency = self.config.get("concurrency", 2)
         if any(not math.isfinite(v) or v <= 0 for v in (self.timeout, self.total_timeout)):

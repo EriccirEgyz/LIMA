@@ -88,9 +88,9 @@ custom_reward_function:
   reward_kwargs:
     model: ${oc.env:OMNIARL_JUDGE_MODEL,null}
     base_url: ${oc.env:OMNIARL_JUDGE_BASE_URL,null}
-    timeout: 120
+    timeout: 180
     attempts: 16
-    total_timeout: 1200
+    total_timeout: 2400
     concurrency: 2
     max_tokens: 8192
     audit_dir: ${oc.env:OMNIARL_LOG_ROOT}/trajectories
@@ -147,8 +147,8 @@ omniarl:
     temperature: 0.0
     max_tokens: null
     # Each simulated reply has its own budget, including the first request and backoff.
-    timeout: 120
+    timeout: 180
     attempts: 16
-    total_timeout: 1200
+    total_timeout: 2400
     # Per rollout worker; eight workers allow at most sixteen simultaneous user calls.
     concurrency: 2

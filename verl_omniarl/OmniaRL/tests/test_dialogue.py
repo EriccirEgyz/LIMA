@@ -104,6 +104,7 @@ class SimulatorTests(unittest.IsolatedAsyncioTestCase):
     async def test_initial_request_can_recover_on_sixteenth_attempt(self):
         request = AsyncMock(side_effect=[user_response("###STOP###")] * 15 + [user_response("Help me.")])
         simulator = UserSimulator([], {"model": "offline-user"}, request=request)
+        self.assertEqual((simulator.attempts, simulator.timeout, simulator.total_timeout), (16, 180, 2400))
         with patch("OmniaRL.user_simulator.asyncio.sleep", new_callable=AsyncMock) as sleep, \
                 patch("OmniaRL.runtime.random.uniform", return_value=1):
             _, public = await simulator.reply([{"role": "user", "content": "Hello"}], initial=True)
@@ -138,7 +139,7 @@ class SimulatorTests(unittest.IsolatedAsyncioTestCase):
 
         async def request(messages):
             clock.now += 10
-            raise baseline.RewardTests.http_error(429, {"Retry-After": "1100"})
+            raise baseline.RewardTests.http_error(429, {"Retry-After": "2300"})
 
         async def sleep(delay):
             clock.now += delay
@@ -149,9 +150,9 @@ class SimulatorTests(unittest.IsolatedAsyncioTestCase):
                 patch("OmniaRL.user_simulator.asyncio.wait_for", wraps=asyncio.wait_for) as wait_for:
             with self.assertRaisesRegex(UserSimulatorError, "total timeout"):
                 await simulator.respond("Hello")
-        self.assertEqual([call.args[1] for call in wait_for.await_args_list], [120, 90])
-        sleeper.assert_awaited_once_with(1100)
-        self.assertEqual(clock.now, 1120)
+        self.assertEqual([call.args[1] for call in wait_for.await_args_list], [180, 90])
+        sleeper.assert_awaited_once_with(2300)
+        self.assertEqual(clock.now, 2320)
 
     async def test_independent_histories_and_commit_only_valid_response(self):
         seen = []
@@ -548,8 +549,8 @@ class SamplerTests(unittest.TestCase):
         self.assertEqual(config.data.max_response_length, 24576)
         self.assertEqual(config.omniarl.max_env_steps, 200)
         self.assertEqual(config.omniarl.max_tool_errors, 20)
-        user = config.omniarl.user
-        self.assertEqual((user.attempts, user.timeout, user.total_timeout), (16, 120, 1200))
+        for settings in (config.omniarl.user, config.custom_reward_function.reward_kwargs):
+            self.assertEqual((settings.attempts, settings.timeout, settings.total_timeout), (16, 180, 2400))
         self.assertIsNone(original.omniarl.max_new_tokens_per_turn)
         # Both entry points now share the entire data configuration.
         config.omniarl.max_new_tokens_per_turn = None

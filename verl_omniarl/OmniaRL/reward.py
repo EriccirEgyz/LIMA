@@ -41,8 +41,8 @@ def judge_messages(evidence: dict) -> list[dict]:
     )}]
 
 
-async def judge_evidence(evidence: dict, request, *, attempts: int = 16, timeout: float = 120,
-                         total_timeout: float = 1200) -> dict:
+async def judge_evidence(evidence: dict, request, *, attempts: int = 16, timeout: float = 180,
+                         total_timeout: float = 2400) -> dict:
     """Bound requests and backoff after acquiring the worker's concurrency slot.
 
     Invalid judgements and transient API failures share the same attempt budget.
@@ -115,7 +115,7 @@ async def judge_evidence(evidence: dict, request, *, attempts: int = 16, timeout
 
 
 async def compute_score(data_source, solution_str, ground_truth, extra_info, *, model=None, base_url=None,
-                        timeout=120, attempts=16, total_timeout=1200, concurrency=2, max_tokens=8192,
+                        timeout=180, attempts=16, total_timeout=2400, concurrency=2, max_tokens=8192,
                         audit_dir=None, **kwargs):
     del solution_str, ground_truth, kwargs
     if data_source not in ("omniabench_dag_s", "omniabench_dag"):

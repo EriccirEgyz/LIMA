@@ -673,20 +673,22 @@ class RewardTests(unittest.IsolatedAsyncioTestCase):
                 responses = iter([bad] * 15 + [self.valid_response()])
                 clock = SimpleNamespace(now=0)
                 async def response(messages):
-                    clock.now += 10
+                    clock.now += 80
                     return next(responses)
                 async def sleep(delay):
                     clock.now += delay
                 request = AsyncMock(side_effect=response)
                 with patch("OmniaRL.reward.time", SimpleNamespace(monotonic=lambda: clock.now)), \
                         patch("OmniaRL.reward.asyncio.sleep", side_effect=sleep), \
+                        patch("OmniaRL.reward.asyncio.wait_for", wraps=asyncio.wait_for) as wait_for, \
                         patch("OmniaRL.runtime.random.uniform", return_value=1):
                     grade = await judge_evidence(self.evidence(), request)
                 self.assertEqual(request.await_count, 16)
+                self.assertEqual([call.kwargs["timeout"] for call in wait_for.await_args_list], [180] * 16)
                 self.assertEqual(grade["avg_result"], 1.0)
                 self.assertEqual(grade["judge_meta"]["llm_calls"], 16)
                 self.assertEqual(grade["judge_meta"]["total_tokens"], 40)
-                self.assertEqual(grade["judge_meta"]["elapsed_seconds"], 895)
+                self.assertEqual(grade["judge_meta"]["elapsed_seconds"], 16 * 80 + 735)
                 self.assertEqual(len(grade["judge_meta"]["attempt_logs"]), 16)
 
     async def test_invalid_judgements_stop_at_configured_attempt_limit(self):
@@ -724,7 +726,7 @@ class RewardTests(unittest.IsolatedAsyncioTestCase):
                 sleep.assert_awaited_once_with(delay)
 
     async def test_retry_after_cannot_exceed_total_budget(self):
-        request = AsyncMock(side_effect=self.http_error(429, {"Retry-After": "1201"}))
+        request = AsyncMock(side_effect=self.http_error(429, {"Retry-After": "2401"}))
         with patch("OmniaRL.reward.asyncio.sleep", new_callable=AsyncMock) as sleep:
             with self.assertRaisesRegex(JudgeError, "total timeout"):
                 await judge_evidence(self.evidence(), request)
@@ -747,7 +749,7 @@ class RewardTests(unittest.IsolatedAsyncioTestCase):
                         patch("OmniaRL.reward.asyncio.wait_for", wraps=asyncio.wait_for) as wait_for, \
                         patch("OmniaRL.runtime.random.uniform", return_value=1):
                     with self.assertRaisesRegex(JudgeError, "total timeout") as caught:
-                        await judge_evidence(self.evidence(), request, timeout=120, total_timeout=50)
+                        await judge_evidence(self.evidence(), request, total_timeout=50)
                 self.assertEqual([call.kwargs["timeout"] for call in wait_for.await_args_list], [50, 25])
                 self.assertEqual(clock.now, 45)
                 sleeper.assert_awaited_once_with(5)
@@ -761,7 +763,7 @@ class RewardTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 cancelled.set()
         with self.assertRaisesRegex(JudgeError, "total timeout"):
-            await asyncio.wait_for(judge_evidence(self.evidence(), request, timeout=120, total_timeout=0.02),
+            await asyncio.wait_for(judge_evidence(self.evidence(), request, total_timeout=0.02),
                                    timeout=1)
         self.assertTrue(cancelled.is_set())
 
@@ -1285,8 +1287,8 @@ class ConfigTests(unittest.TestCase):
             self.assertFalse(config.trainer.val_before_train)
             self.assertLess(config.trainer.test_freq, 0)
             self.assertEqual(config.custom_reward_function.reward_kwargs.attempts, 16)
-            self.assertEqual(config.custom_reward_function.reward_kwargs.timeout, 120)
-            self.assertEqual(config.custom_reward_function.reward_kwargs.total_timeout, 1200)
+            self.assertEqual(config.custom_reward_function.reward_kwargs.timeout, 180)
+            self.assertEqual(config.custom_reward_function.reward_kwargs.total_timeout, 2400)
             self.assertEqual(config.omniarl.max_env_steps, 200)
             self.assertNotIn("max_tool_calls", config.omniarl)
             self.assertEqual(config.omniarl.max_tool_errors, 20)
@@ -1390,9 +1392,9 @@ class RewardHookTests(unittest.IsolatedAsyncioTestCase):
                                        usage=SimpleNamespace(total_tokens=23))
 
         with tempfile.TemporaryDirectory() as root:
-            budget = 1200
+            reward_options = {}
             async def reward_fn(**kwargs):
-                return await compute_score(**kwargs, audit_dir=root, total_timeout=budget)
+                return await compute_score(**kwargs, audit_dir=root, **reward_options)
             data = DataProto(batch=TensorDict({"responses": torch.tensor([[1]]),
                                               "attention_mask": torch.tensor([[1, 1]])}, batch_size=1),
                              non_tensor_batch={"data_source": np.array(["omniabench_dag_s"], dtype=object),
@@ -1411,6 +1413,7 @@ class RewardHookTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["reward_extra_info"]["env_steps"], 22)
             self.assertEqual(result["reward_extra_info"]["truncated"], 1.0)
             self.assertEqual(clients[0]["max_retries"], 0)
+            self.assertEqual(clients[0]["timeout"], 180)
             self.assertEqual(seen[0]["extra_body"], {"thinking": {"type": "disabled"}})
             self.assertEqual(seen[0]["temperature"], 0.0)
             audit = json.loads((Path(root) / "hook-test.json").read_text())
@@ -1447,7 +1450,7 @@ class RewardHookTests(unittest.IsolatedAsyncioTestCase):
 
             async def stalled_request(**kwargs):
                 await asyncio.Event().wait()
-            budget = 0.02
+            reward_options["total_timeout"] = 0.02
             with patch.dict(os.environ, settings), patch("openai.AsyncOpenAI", FakeClient), \
                     patch.object(FakeClient, "create", side_effect=stalled_request):
                 with self.assertRaisesRegex(JudgeError, "total timeout"):
