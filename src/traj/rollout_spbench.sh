@@ -20,8 +20,9 @@
 #   python3 src/traj/prepare_tasks.py data/rl/route1/route1_ready.json data/raw/spbench_route1_prepared.json
 #
 # 可选覆盖:
-#   MODEL=deepseek-v4-pro       agent + user 模拟器同款(负责人指定)
-#   JUDGE_MODEL=xxx             rubric judge,默认与 MODEL 同款
+#   MODEL=deepseek-v4-pro       Agent 模型
+#   USER_MODEL=xxx              模拟用户模型，默认跟随 MODEL
+#   JUDGE_MODEL=xxx             Rubric Judge 模型，默认跟随 MODEL，独立于 USER_MODEL
 #   TEMPERATURE=0.5             agent 采样温度,默认 0.5(harness 默认值)
 #   WORKERS=16                  Route1 默认并发 16
 #   OMNIA_PYTHON=...            指定解释器，默认优先 evaluation/.venv、再用 ~/envs/gyz_rl
@@ -32,12 +33,11 @@
 #                               一批重编号(如 +N)再合并,否则同 key 后写覆盖会丢样本
 #   OUT_NAME=full_pass7         覆盖保存目录最后一级名(默认 verify/smoke→smoke,
 #                               full→full)。如 passk7 想与 pass_k=1 分目录存放时用
-# 注:三态思考控制(负责人要求:agent 开,user/rubric 关)
-#   agent : --enable-thinking 显式开(yibuapi 默认也开,显式传防中转改默认后静默翻车)
-#   user/judge : --thinking-config 显式关。harness 原本对 deepseek 不传思考参数 =
-#               走中转默认 = 全开(2026-08-27 实测 user/judge 偷偷 think 已坐实),
-#               已在 agent_llm_inference.py + user_llm_inference.py 打 patch:
-#               deepseek 模型注入 thinking 参数(enabled/disabled)
+# 混合模型示例（从 LIMA 根目录离线检查）：
+#   MODEL=glm-5.3-flash USER_MODEL=deepseek-v4.1-flash-1214 JUDGE_MODEL=deepseek-v4.1-flash-1214 \
+#     OUT_NAME=glm53_ds41_pass7 ./src/traj/rollout_spbench.sh --mode route1 --dry-run
+# 思考设置：Agent 开，User 和 Judge 关。DeepSeek 请求显式传入 thinking.type，
+# GLM 的思考模式由服务端默认设置决定。
 # ============================================================
 set -euo pipefail
 
@@ -55,6 +55,7 @@ done
 
 BASE_URL="${BASE_URL:-https://yibuapi.com/v1}"
 MODEL="${MODEL:-deepseek-v4-pro}"
+USER_MODEL="${USER_MODEL:-$MODEL}"
 JUDGE_MODEL="${JUDGE_MODEL:-$MODEL}"
 TEMPERATURE="${TEMPERATURE:-0.5}"
 OUT_NAME="${OUT_NAME:-}"
@@ -129,7 +130,7 @@ ARGS=(
   --task-items-path "$TASKS" --global-id-range "$GLOBAL_ID_RANGE"
   --agent-model "$MODEL" --agent-provider openai
   --agent-api-key AGENT_API_KEY --agent-base-url "$BASE_URL"
-  --user-model "$MODEL" --user-provider openai
+  --user-model "$USER_MODEL" --user-provider openai
   --user-api-key AGENT_API_KEY --user-base-url "$BASE_URL"
   --rubric-judge-model "$JUDGE_MODEL" --rubric-judge-provider openai
   --rubric-judge-api-key AGENT_API_KEY --rubric-judge-base-url "$BASE_URL"
@@ -212,6 +213,6 @@ if [[ "$MODE" == route1 ]]; then
   fi
 fi
 LOG="$LOG_DIR/rollout_${MODE}_pass${PASS_K}_$(date +%Y%m%d_%H%M%S).log"
-echo "=== $MODE model=$MODEL temperature=$TEMPERATURE pass_k=$PASS_K → $OUT ==="
+echo "=== $MODE agent=$MODEL user=$USER_MODEL judge=$JUDGE_MODEL temperature=$TEMPERATURE pass_k=$PASS_K → $OUT ==="
 echo "log=$LOG"
 run_spbench 2>&1 | tee "$LOG"
