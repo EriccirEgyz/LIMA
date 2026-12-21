@@ -8,7 +8,7 @@ LIMA_DIR="$(cd "$MIXED_REPO_ROOT/.." && pwd)"
 ########################### user-adjustable ###########################
 # 3:1 SFT 第 1 个 epoch。优先使用外部指定的 GPU。
 export MODEL_PATH="${MODEL_PATH:-$LIMA_DIR/LLaMA-Factory/models/qwen3-8b/dag_s95_spbench32_sft_32k/checkpoint-11}"
-export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES-0,1}"
+export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES-0,1,2,3,4,5,6,7}"
 
 # Route4 200 题、Route1 67 题，选题 seed=42。先用 OmniaRL.prepare_dialogue
 # 在题集目录准备首轮用户请求并生成 train.json。文件题按 fs_inputs 初始化。
@@ -21,7 +21,7 @@ export TRAIN_BATCH_SIZE="${TRAIN_BATCH_SIZE:-64}"
 export PPO_MINI_BATCH_SIZE="${PPO_MINI_BATCH_SIZE:-16}"
 export TOTAL_EPOCHS="${TOTAL_EPOCHS:-10}"
 export TOTAL_TRAINING_STEPS="${TOTAL_TRAINING_STEPS:-null}"
-export SAVE_FREQ="${SAVE_FREQ:-1}"
+export SAVE_FREQ="${SAVE_FREQ:-4}"
 
 # 配比由题集决定。每轮随机打乱，267 题按每批 64 题取 4 批，丢弃尾部 11 题。
 # 在终端配置 OMNIARL_USER_* 和 OMNIARL_JUDGE_*，用户模型需与首轮准备时一致。
