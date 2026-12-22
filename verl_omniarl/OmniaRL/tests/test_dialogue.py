@@ -360,7 +360,7 @@ class DialogueRolloutTests(unittest.IsolatedAsyncioTestCase):
         from OmniaRL.summarize import summarize
 
         task = dialogue_task()
-        items = [{**r, "passed": i == 0, "earned_score": r["points"] if i == 0 else 0}
+        items = [{"tag": r["tag"], "passed": i == 0, "reason": "Checked the final state"}
                  for i, r in enumerate(task["rubrics"])]
         class Client:
             def __init__(self, **kwargs):
@@ -371,7 +371,7 @@ class DialogueRolloutTests(unittest.IsolatedAsyncioTestCase):
                 pass
             async def create(self, **kwargs):
                 return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(
-                    content=json.dumps({"items": items, "avg_result": 0, "earned_score": 2, "total_score": 3})))],
+                    content=json.dumps({"items": items})))],
                     usage=SimpleNamespace(total_tokens=23))
         with tempfile.TemporaryDirectory() as root:
             output, _, _ = await self.run_loop([baseline.response(baseline.CREATE), baseline.response(final="Done")],
@@ -381,11 +381,13 @@ class DialogueRolloutTests(unittest.IsolatedAsyncioTestCase):
                 result = await compute_score("omniabench_dag", "ignored", "rubric", {"omni_evidence": evidence},
                     model="offline-judge", base_url="http://unused.invalid/v1", attempts=1, audit_dir=root)
             self.assertAlmostEqual(result["score"], 2 / 3, places=3)
+            self.assertEqual(result["judge_calls"], 1)
             self.assertEqual(result["full_success"], 0)
             self.assertEqual(result["user_tokens"], 0)  # Terminal STOP needs no next actor invocation.
             self.assertEqual(result["user_api_tokens"], 7)
             report = summarize(list(Path(root).glob("*.json")), 1)
             self.assertEqual(report["by_interaction_mode"]["conversation"]["scored_rollouts"], 1)
+            self.assertEqual(report["judge_calls"], 1)
             self.assertEqual(report["user_api_calls"], 1)
 
     async def test_mixed_verl_batch_preserves_masks_and_separate_grpo_groups(self):

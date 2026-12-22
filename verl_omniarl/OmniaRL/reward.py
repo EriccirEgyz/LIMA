@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 import os
@@ -14,14 +15,65 @@ from OmniaRL.runtime import JudgeError, digest, load_runtime, retry_after_second
 
 _LIMITS = WeakKeyDictionary()
 _LOG = logging.getLogger(__name__)
+_JUDGE_PROTOCOL = "rubric_decisions_v2"
+
+# Keep the native grading rules, but ask for decisions only. The standalone
+# OmniaBench evaluator still uses its original prompt and response schema.
+_JUDGE_EN = """You are a strict evaluator of task execution results.
+Use the task, initial and final states, final assistant response and trajectory evidence
+to make a binary judgement for each entry in rubric_items.
+
+1. Judge only from the evidence. Do not invent facts.
+2. If evidence is insufficient, set passed to false and briefly explain what is missing.
+3. For colloquial names or aliases, use all available context to judge the intended task.
+4. If a criterion has a prerequisite that does not hold, mark that criterion as passed.
+
+Return only a JSON object with an items array, without Markdown. Include every rubric tag
+exactly once. Each item must contain only the original tag, a JSON boolean passed (true
+if satisfied, false otherwise), and a nonempty reason briefly citing the evidence.
+Do not copy weights or categories or calculate scores.
+{"items":[{"tag":"G1","passed":false,"reason":"Brief evidence for this decision"}]}"""
+
+_JUDGE_ZH = """你是一名严格的任务执行结果评测员。
+结合任务描述、初始状态、最终状态、智能体最后的回复和执行轨迹，逐项判断 rubric_items。
+
+1. 只能依据输入证据判断，不要臆造未出现的信息。
+2. 若证据不足，判为不满足，并在 reason 中简短说明缺少的证据。
+3. 遇到口语化称呼或别名时，结合全部上下文判断是否完成对应语义的任务。
+4. 若评分项有适用前提且该前提不成立，直接判定该项满足。
+
+只输出含 items 数组的 JSON 对象，不要使用 Markdown。原始评分项的每个 tag 必须恰好出现一次。
+每项只输出原始 tag、布尔值 passed（满足为 true，不满足为 false）和简述判断依据的非空 reason。
+不要抄写权重、类别或计算分数。
+{"items":[{"tag":"G1","passed":false,"reason":"简述该项的判断依据"}]}"""
+
+_EVIDENCE = """
+
+# task
+{task}
+
+# init_state
+{init_state}
+
+# final_state
+{final_state}
+
+# final_assistant_response
+{final_assistant_response}
+
+# trajectory_summary
+{trajectory_summary}
+
+# rubric_items
+{rubric_items}
+"""
 
 
 def judge_messages(evidence: dict) -> list[dict]:
     load_runtime()
-    from result_evaluator import (RUBRIC_JUDGE_TEMPLATE, RUBRIC_JUDGE_TEMPLATE_EN,
-                                  _build_trajectory_summary, _find_last_assistant_response, _safe_json_dumps)
+    from result_evaluator import _build_trajectory_summary, _find_last_assistant_response, _safe_json_dumps
 
-    template = RUBRIC_JUDGE_TEMPLATE_EN if evidence["lang"] == "en" else RUBRIC_JUDGE_TEMPLATE
+    instructions = _JUDGE_EN if evidence["lang"] == "en" else _JUDGE_ZH
     summary = _build_trajectory_summary(evidence)
     if evidence.get("interaction_mode") == "conversation":
         # Preserve the initial user utterance and full public conversation. Native summaries
@@ -32,13 +84,69 @@ def judge_messages(evidence: dict) -> list[dict]:
                                 if message.get("role") != "system"],
             "steps": evidence["trajectory"],
         }
-    return [{"role": "user", "content": template.format(
+    return [{"role": "user", "content": instructions + _EVIDENCE.format(
         task=evidence["task_text"], init_state=_safe_json_dumps(evidence["init_state"]),
         final_state=_safe_json_dumps(evidence["final_state"]),
         final_assistant_response=_find_last_assistant_response(evidence["messages"]),
         trajectory_summary=_safe_json_dumps(summary),
         rubric_items=_safe_json_dumps(evidence["rubrics"]),
     )}]
+
+
+def _score_decisions(obj: dict | None, rubrics: list[dict], *, lang: str = "en") -> tuple[dict | None, str]:
+    """Validate and score in rubric order. Only put trusted rubric tags in error messages."""
+    en = lang == "en"
+    if obj is None:
+        return None, "No JSON judgement" if en else "未能解析出 JSON 对象"
+    items = obj.get("items")
+    if not isinstance(items, list):
+        return None, "missing or invalid items array" if en else "缺少 items 数组或类型有误"
+
+    expected = {r["tag"] for r in rubrics}
+    decisions = {}
+    for index, item in enumerate(items):
+        if not isinstance(item, dict):
+            return None, f"items[{index}] must be an object" if en else f"items[{index}] 必须是对象"
+        tag = item.get("tag")
+        if not isinstance(tag, str) or not tag.strip() or tag not in expected:
+            return None, f"missing or unknown items[{index}].tag" if en else f"items[{index}].tag 缺失或不在原表中"
+        if tag in decisions:
+            return None, f"duplicate tag {tag}" if en else f"重复的 tag {tag}"
+        decisions[tag] = item
+    if len(decisions) != len(rubrics):
+        missing = ", ".join(r["tag"] for r in rubrics if r["tag"] not in decisions)
+        return None, f"missing tags {missing}" if en else f"缺少 tag {missing}"
+
+    scored = []
+    for rubric in rubrics:
+        tag, points = rubric["tag"], rubric["points"]
+        item = decisions[tag]
+        passed, reason = item.get("passed"), item.get("reason")
+        if type(passed) is not bool:
+            return None, f"passed is not a boolean for {tag}" if en else f"{tag} 的 passed 必须是布尔值"
+        if not isinstance(reason, str) or not reason.strip():
+            return None, f"missing or empty reason for {tag}" if en else f"{tag} 的 reason 必须是非空字符串"
+        # Never use model-supplied weights, categories, or arithmetic.
+        scored.append({"tag": tag, "category": rubric["category"], "points": points,
+                       "passed": passed, "earned_score": points if passed else 0, "reason": reason.strip()})
+
+    earned = sum(item["earned_score"] for item in scored)
+    total = sum(item["points"] for item in scored)
+    return {"earned_score": earned, "total_score": total, "avg_result": round(earned / total, 4),
+            "summary": "", "items": scored}, ""
+
+
+def _validation_feedback(error: str, rubrics: list[dict], lang: str, attempt: int) -> str:
+    """Give format guidance without replaying model text or suggesting pass/fail decisions."""
+    tags = json.dumps([r["tag"] for r in rubrics], ensure_ascii=False)
+    if lang == "en":
+        return (f"\n# Format validation failed on attempt {attempt} ({error}).\n"
+                f"Return a complete JSON object with {len(rubrics)} entries in items. Use each tag in {tags} once.\n"
+                "For each tag include passed (true or false without quotes) and a short nonempty reason. "
+                "Base all decisions on the original evidence.")
+    return (f"\n# 第 {attempt} 次回复格式校验失败（{error}）。\n"
+            f"请重新输出完整 JSON 对象。items 数组应包含 {len(rubrics)} 项，{tags} 中的每个 tag 恰好出现一次。\n"
+            "每项填写 tag、布尔值 passed（true 或 false，不加引号）和简短非空的 reason。仍按原始证据判断。")
 
 
 async def judge_evidence(evidence: dict, request, *, attempts: int = 16, timeout: float = 180,
@@ -50,11 +158,17 @@ async def judge_evidence(evidence: dict, request, *, attempts: int = 16, timeout
     """
     load_runtime()
     from openai import APIConnectionError, APIStatusError
-    from result_evaluator import _extract_json_obj, _normalize_rubric_eval_obj
+    from result_evaluator import _extract_json_obj
 
     if attempts < 1 or any(not math.isfinite(value) or value <= 0 for value in (timeout, total_timeout)):
         raise ValueError("Judge attempts and finite timeouts must be positive")
-    messages = judge_messages(evidence)
+    rubrics = evidence["rubrics"]
+    if not rubrics or any(type(r["points"]) is not int or r["points"] <= 0 for r in rubrics):
+        raise JudgeError("Expected nonempty rubrics with positive integer weights")
+    base_messages = judge_messages(evidence)
+    messages = base_messages
+    prompt_hash = digest(messages)
+    feedback = ""
     logs, usage_tokens = [], 0
     start = time.monotonic()
     reason = "attempt limit reached"
@@ -63,6 +177,7 @@ async def judge_evidence(evidence: dict, request, *, attempts: int = 16, timeout
         if remaining <= 0:
             reason = "total timeout reached"
             break
+        request_log = {"attempt": attempt, "prompt_sha256": prompt_hash, "validation_feedback": feedback}
         request_start = time.monotonic()
         retry_after = 0
         try:
@@ -70,7 +185,7 @@ async def judge_evidence(evidence: dict, request, *, attempts: int = 16, timeout
         except (TimeoutError, ConnectionError, APIConnectionError, APIStatusError) as exc:
             status = getattr(exc, "status_code", None)
             headers = getattr(getattr(exc, "response", None), "headers", {})
-            logs.append({"attempt": attempt, "error": type(exc).__name__, "http_status": status,
+            logs.append({**request_log, "error": type(exc).__name__, "http_status": status,
                          "request_id": getattr(exc, "request_id", None) or headers.get("x-request-id"),
                          "elapsed_seconds": time.monotonic() - request_start})
             if isinstance(exc, APIStatusError) and not (status in (408, 409, 429) or 500 <= status < 600):
@@ -82,17 +197,19 @@ async def judge_evidence(evidence: dict, request, *, attempts: int = 16, timeout
         else:
             text = response["content"]
             usage_tokens += int(response.get("total_tokens", 0) or 0)
-            obj = _extract_json_obj(text)
-            if obj is None:
-                normalized, error = None, "No JSON judgement"
-            else:
-                normalized, error = _normalize_rubric_eval_obj(obj, evidence["rubrics"])
-            logs.append({"attempt": attempt, "content": text, "validation_error": error,
+            normalized, error = _score_decisions(_extract_json_obj(text), rubrics, lang=evidence["lang"])
+            logs.append({**request_log, "content": text, "validation_error": error,
                          "elapsed_seconds": time.monotonic() - request_start})
             if normalized is not None:
                 return {**normalized, "judge_meta": {"parse_success": True, "llm_calls": attempt,
                         "total_tokens": usage_tokens, "elapsed_seconds": time.monotonic() - start,
-                        "prompt_sha256": digest(messages), "attempt_logs": logs}}
+                        "prompt_sha256": logs[0]["prompt_sha256"], "attempt_logs": logs}}
+            if attempt < attempts:
+                # Replace the previous hint. A transient transport error reuses the current request unchanged.
+                feedback = _validation_feedback(error, rubrics, evidence["lang"], attempt)
+                original = base_messages[-1]
+                messages = [*base_messages[:-1], {**original, "content": original["content"] + feedback}]
+                prompt_hash = digest(messages)
         if attempt == attempts:
             break
         delay = retry_delay_seconds(attempt, retry_after)
@@ -160,12 +277,14 @@ async def compute_score(data_source, solution_str, ground_truth, extra_info, *, 
     except Exception as exc:
         if audit_path:
             write_json(audit_path, {"status": "judge_error", "evidence": evidence,
-                                   "judge_model": model, "error_type": type(exc).__name__,
+                                   "judge_model": model, "judge_protocol": _JUDGE_PROTOCOL,
+                                   "error_type": type(exc).__name__,
                                    "error": str(exc) if isinstance(exc, JudgeError) else type(exc).__name__,
                                    "attempt_logs": getattr(exc, "attempt_logs", [])})
         raise
     if audit_path:
-        write_json(audit_path, {"status": "scored", "evidence": evidence, "grade": grade, "judge_model": model})
+        write_json(audit_path, {"status": "scored", "evidence": evidence, "grade": grade,
+                               "judge_model": model, "judge_protocol": _JUDGE_PROTOCOL})
     score = float(grade["avg_result"])
     if not 0 <= score <= 1:
         raise JudgeError("Normalized rubric score outside [0, 1]")
