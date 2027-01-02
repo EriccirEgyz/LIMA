@@ -6,6 +6,7 @@
 #   bash src/traj/rollout_program.sh --mode smoke            # 3 题 × 2 次
 # 可用环境变量覆盖 MODEL、BASE_URL、TEMPERATURE、PASS_K、WORKERS、OUT_NAME。
 # 非交互运行前请设置 AGENT_API_KEY。可指定 OMNIA_PYTHON 和 PROGRAM_TASKS。
+# --dry-run 可不提供密钥。如果已设置密钥，会在本地检查格式，不发请求。
 set -euo pipefail
 
 MODE=smoke
@@ -83,11 +84,31 @@ ARGS=(
 )
 if (( RESUME )); then ARGS+=(--resume); fi
 
+if (( ! DRY_RUN )); then
+  if (( ! RESUME )) && [[ -e $SAVE || -e ${SAVE%.json}.runs.jsonl || -d ${SAVE%.json}_incremental_shards ]]; then
+    echo "已有采样记录。续跑加 --resume，新批次请更换 OUT_NAME。" >&2
+    exit 1
+  fi
+  if [[ -z ${AGENT_API_KEY:-} && -t 0 ]]; then
+    IFS= read -r -s -p "API Key: " AGENT_API_KEY
+    echo
+  fi
+  : "${AGENT_API_KEY:?请设置 AGENT_API_KEY，离线检查请用 --dry-run}"
+  export AGENT_API_KEY
+fi
+
 # 与实跑共用评测器的参数解析和选题逻辑，避免误用其他路线或不完整题库。
 "$OMNIA_PYTHON" -I -B -X utf8 - "$EVAL" "${ARGS[@]}" <<'PY'
 import json
+import os
+import re
 import sys
 from pathlib import Path
+
+# 检查经过 PowerShell 和 Git Bash 后 Python 实际收到的值。兼容自定义接口的 Bearer token。
+key = os.environ.get("AGENT_API_KEY")
+if key and (key == "sk-" or not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", key)):
+    raise SystemExit("AGENT_API_KEY 格式异常。请只粘贴密钥，检查空白、换行、控制字符和多余标点。")
 
 root = Path(sys.argv.pop(1))
 sys.path.insert(0, str(root / "scripts"))
@@ -112,17 +133,6 @@ print(f"tasks={Path(args.task_items_path).resolve()}\nout={args.save_file_path}"
 PY
 if (( DRY_RUN )); then exit 0; fi
 
-if (( ! RESUME )) && [[ -e $SAVE || -e ${SAVE%.json}.runs.jsonl || -d ${SAVE%.json}_incremental_shards ]]; then
-  echo "已有采样记录。续跑加 --resume，新批次请更换 OUT_NAME。" >&2
-  exit 1
-fi
-if [[ -z ${AGENT_API_KEY:-} && -t 0 ]]; then
-  read -r -s -p "API Key ($BASE_URL): " AGENT_API_KEY
-  echo
-fi
-: "${AGENT_API_KEY:?请设置 AGENT_API_KEY，离线检查请用 --dry-run}"
-export AGENT_API_KEY
-
 # 留下实跑参数和最终统计，不把密钥或 API 错误响应写入日志。
 mkdir -p "$OUT" "$LIMA/logs/program"
 if command -v flock >/dev/null 2>&1; then
@@ -133,5 +143,49 @@ LOG="$LIMA/logs/program/rollout_${MODE}_pass${PASS_K}_$(date +%Y%m%d_%H%M%S).log
 printf 'mode=%s agent=%s temperature=%s pass_k=%s workers=%s resume=%s\ntasks=%s\nout=%s\n' \
   "$MODE" "$MODEL" "$TEMPERATURE" "$PASS_K" "$WORKERS" "$RESUME" "$TASKS" "$SAVE" | tee "$LOG"
 echo "进度行的 score 只统计 rubric，Program 满分次数请看结束后的 verifier 统计。"
-"$OMNIA_PYTHON" -I -B -X utf8 -u "$EVAL/scripts/run_eval.py" "${ARGS[@]}"
+"$OMNIA_PYTHON" -I -B -X utf8 -u - "$EVAL" "${ARGS[@]}" <<'PY'
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(sys.argv.pop(1)) / "scripts"))
+import run_eval
+from agent import agent_llm_inference as llm
+
+# 仅在本次 Program 进程内包装请求。原始异常可能含 Authorization 或响应正文。
+create_completion = llm._create_chat_completion
+
+
+def diagnostic_completion(*args, **kwargs):
+    try:
+        return create_completion(*args, **kwargs)
+    except Exception as exc:
+        chain = []
+        cause = exc
+        while cause is not None and len(chain) < 6:
+            label = type(cause).__name__
+            # 评测器会把消息中的 BadRequestError 当成不可重试标记。
+            if label == "BadRequestError":
+                label = "HTTPBadRequest"
+            for field in ("status_code", "errno", "winerror"):
+                value = getattr(cause, field, None)
+                if isinstance(value, int):
+                    label += f" {field}={value}"
+            if label == "LocalProtocolError" and "illegal header" in str(cause).lower():
+                label += " (invalid header)"
+            if label == "RemoteProtocolError" and "disconnected" in str(cause).lower():
+                label += " (server disconnected)"
+            chain.append(label)
+            cause = cause.__cause__ or cause.__context__
+        # 保留原评测器判定不可重试错误的关键词，绝不拼接原始错误文本。
+        markers = ("maximum context length is", "max_context_length",
+                   "invalid_request_error", "BadRequestError", "parameter=input_tokens")
+        message = str(exc)
+        reason = next((tag for tag in markers if tag in message), "")
+        summary = " -> ".join(chain)
+        raise RuntimeError(f"[Program API] {summary} {reason}".rstrip()) from None
+
+
+llm._create_chat_completion = diagnostic_completion
+run_eval.main()
+PY
 "$OMNIA_PYTHON" -I -B -X utf8 "$LIMA/src/traj/summarize_task_passes.py" --input "$SAVE" | tee -a "$LOG"
