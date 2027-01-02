@@ -50,6 +50,29 @@ At each step, you will receive one of two types of information: a user reply, or
 - When you believe the task has been completed, clearly inform the user of the result and ask whether there are any new tasks or follow-up requests.
 """
 
+def lima_rollout_prompt(prompt: str, global_id, lang: str) -> str:
+    """Replace only the completion rule for the Solver and Program IDs in configs/routes.json."""
+    if isinstance(global_id, str) and global_id.isdecimal():
+        global_id = int(global_id)
+    if not isinstance(global_id, int):
+        return prompt
+
+    if 1_000_000 <= global_id <= 1_000_059:  # Solver
+        rule = (
+            "When done, give the concrete solution and the requested justification in the specified format. Do not call any more tools."
+            if lang == "en" else "任务完成后，按题目要求的格式给出具体方案和所需的理由，不再调用工具。"
+        )
+    elif 2_000_000 <= global_id <= 2_000_046:  # Program
+        rule = (
+            "When done, return only a JSON object matching the requested schema. Do not add Markdown fences, extra text, or further tool calls."
+            if lang == "en" else "任务完成后，只输出符合题目指定结构的 JSON 对象，不加 Markdown 代码围栏或额外文字，不再调用工具。"
+        )
+    else:
+        return prompt
+
+    return "\n".join(f"- {rule}" if "`Task Completed`" in line else line for line in prompt.split("\n"))
+
+
 def merge_tools_into_system_prompt(
     system_prompt: Optional[str] = None,
     tools: Optional[List[Dict[str, Any]]] = None

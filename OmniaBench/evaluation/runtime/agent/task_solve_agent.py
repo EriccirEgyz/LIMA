@@ -2,8 +2,13 @@
 Task solving agent for interactive environments.
 """
 import datetime
+import os
 from copy import deepcopy
-from agent.system_prompt_util import conversational_system_prompt, non_conversational_system_prompt, conversational_system_prompt_en, non_conversational_system_prompt_en, merge_tools_into_system_prompt
+from agent.system_prompt_util import (
+    conversational_system_prompt, non_conversational_system_prompt,
+    conversational_system_prompt_en, non_conversational_system_prompt_en,
+    lima_rollout_prompt, merge_tools_into_system_prompt,
+)
 from agent.agent_llm_inference import llm_inference_fc, llm_inference_prompt
 from omniabench_env.utils.env_util import get_state_info
 
@@ -122,7 +127,9 @@ class TaskSolveAgent:
         if self.env_name in ["tau_bench_retail", "tau_bench_airline", "omniabench_conversation_rl", "omniabench_conversation_sft", "conv_custom_wo_reward", "acebench_multi_turn"] :
             system_prompt = conversational_system_prompt_en if self.lang == "en" else conversational_system_prompt
         elif self.env_name in ["omniabench_non_conversation_rl", "omniabench_non_conversation_sft","bfcl", "acebench_multi_step"]:
-            system_prompt = non_conversational_system_prompt_en if self.lang == "en" else non_conversational_system_prompt 
+            system_prompt = non_conversational_system_prompt_en if self.lang == "en" else non_conversational_system_prompt
+            if self.env_name == "omniabench_non_conversation_rl" and os.getenv("LIMA_ROLLOUT_PROMPTS") == "1":
+                system_prompt = lima_rollout_prompt(system_prompt, info["task"].get("global_id"), self.lang)
         else:
             raise RuntimeError(f"Unknown env_name: {self.env_name}")  
         
