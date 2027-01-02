@@ -1,7 +1,71 @@
-# OmniaRL: 完整对话 / DAG-S + rubric reward
+# OmniaRL 的 DAG-S、Route1、Solver 和 Program 训练
 
 本模块基于官方 verl 提交 `d62da4950573d7a4b7ef2362337952e7ab59e78d`（0.6.1），
-使用 SGLang、FSDP2 和 GRPO 训练完整的 OmniaBench 工具任务，支持 DAG-S 和带用户模拟器的对话任务。
+使用 SGLang、FSDP2 和 GRPO 训练完整的 OmniaBench 工具任务。
+
+## 任务与评分
+
+训练端读取 `OmniaBench/evaluation/data/task_domain_map.json`，按 `global_id` 识别题目。
+单轮任务可以连续使用多个工具。DAG-S、Route1 和 Solver 均使用下文的 `rubric_decisions_v2`。
+Program 由题目自带的 Verifier 在本地评分。
+
+| 领域 | 数据来源标记 | 公开输入及结束方式 |
+| --- | --- | --- |
+| DAG-S | `omniabench_dag_s` | 给定任务，执行后回复 `Task Completed` |
+| Route1 | `omniabench_dag` | 从已准备的首轮用户消息开始，模拟用户发出 STOP 后结束 |
+| Solver | `omniabench_solver` | 给定任务，最后提交具体方案和题目要求的理由 |
+| Program | `omniabench_program` | 给定任务，最后只提交题目要求的 JSON 对象 |
+
+Solver 和 Program 复用教师 rollout 的中英文 `lima_rollout_prompt`，无需单独设置
+`LIMA_ROLLOUT_PROMPTS`。Solver 的裁判能看到最终回复、实际工具轨迹及初始和最终状态，
+按原权重计分。教师满分次数只用于选题，训练时每条新轨迹独立评分。
+
+### Program 的终局奖励
+
+每道 Program 题需要可信的 `verifier_code` 和 `ground_truth_answer`。环境子进程收到
+正式提交的最终回复后调用 OmniaBench 的 `evaluate_verifier`。只传入该条回复，沿用原生
+答案提取和计分逻辑。即使题目带有 rubrics，也不会调用大模型裁判或用户模拟器。
+标准答案和评分代码不进入模型提示词。预检在环境子进程中用标准答案自测，确认可得满分。
+
+| 情况 | 处理 |
+| --- | --- |
+| 最终回复能提取候选答案 | 直接使用 Verifier 的分数，范围为 0 到 1，保留部分分 |
+| 最终回复提取不到答案 | 记 0 分，不查找历史消息、工具参数或环境返回 |
+| 已有采样后生成超时、步数或 token 预算耗尽，且无最终提交 | 记 0 分，保留截断原因 |
+| Verifier 抛出异常、结果缺失或无效 | 报错停止当前批次，避免把评分故障当作模型失败 |
+
+审计协议为 `program_final_answer_v1`。未提交和无法解析在 `grade` 中分别记录为
+`no_final_submission` 和 `no_candidate_answer_json_extracted`。首次生成就超时时没有可训练的
+采样 token，仍会报错。环境进程、工具通信和 Verifier 故障也会报错。
+
+### 单独训练和四类混训
+
+Solver 教师采样的最终汇总生成后，从 LIMA 根目录执行以下命令生成单独的题集。
+默认保留 7 次采样中满分 1 至 4 次的题目。
+
+```bash
+python -B -X utf8 src/select/select_rl_by_difficulty.py --domain solver --train-dir data/rl/solver
+```
+
+单独训练时将 `TRAIN_FILE` 指向 `data/rl/solver/train.json` 或 `data/rl/program/train.json`
+的绝对路径，设置独立的 `EXPERIMENT_NAME`，使用 `verl_omniarl/run_qwen3_8b_mixed.sh`。
+单独训练 Program 且未启用其他领域的验证时，无需裁判和用户服务。Solver 只需裁判服务。
+默认 batch 为 64，大于现有 Program 的 9 题和 Solver 全库的 60 题。按长度过滤后的可用题数和 GPU 并行度设置
+`TRAIN_BATCH_SIZE` 和 `PPO_MINI_BATCH_SIZE`，前者不能超过可用题数且必须能被后者整除。
+
+四类混训可在教师采样汇总完成后从 LIMA 根目录执行以下命令。示例排除环境存在已知异常的
+Program 题 `2000019`，请使用新的输出目录。
+
+```bash
+python -B -X utf8 src/select/select_rl_by_difficulty.py \
+  --domain dag_s --domain route1 --domain solver --domain program \
+  --exclude-global-id 2000019 --split-dir data/rl/omni_mixed/four_domains
+```
+
+按下文的混合数据准备步骤将 `conversation.json` 和 `non_conversation.json` 合并为训练文件。
+仅 Route1 需要准备用户首句。使用新的训练文件和实验名，原 RL2 入口仍只接受固定的 226 题。
+
+## 运行环境
 
 本机的新仓库是 `LIMA/verl_omniarl/`。原有 `LIMA/verl/`、EnvFactory 复现代码及
 `setup_rl_env_h200_236.sh` 保留原样。共享 `gyz_rl` 的依赖，但新入口通过 `PYTHONPATH`
@@ -19,7 +83,7 @@
 | `tasks.py`, `dataset.py` | 每个完整任务对应一条输入；按该题工具表计算 prompt 长度 |
 | `env.py`, `env_worker.py` | 复用原生环境；每条 rollout 使用独立进程、随机种子和临时文件目录 |
 | `agent_loop.py` | 经 verl 的当前 SGLang 权重生成；顺序执行工具；保留采样 token 和 loss mask |
-| `reward.py` | 裁判逐项判定，Python 按原 rubric 权重计分，限制并发与重试 |
+| `reward.py` | 按领域返回 Verifier 分数或加权 Rubric 分数，记录评分结果和失败原因 |
 | `user_simulator.py`, `prepare_dialogue.py` | 原生用户提示和 STOP 协议；缓存首轮请求，异步生成后续用户回复 |
 | `configs/` | 原生 verl 配置扩展；默认只做两次更新的验收任务 |
 | `prepare_data.py`, `preflight.py` | 数据版本记录及不调用模型 API 的检查 |
@@ -30,7 +94,7 @@
 独立部署时用 `OMNIABENCH_EVALUATION_ROOT=/path/to/OmniaBench/evaluation` 指定位置。
 已核验的依赖版本和原生运行时文件哈希见 `environment.json`；运行时本身不复制到本模块。
 
-任务来自 `scuuy666/OmniaBench` 数据集提交
+DAG-S 任务来自 `scuuy666/OmniaBench` 数据集提交
 `394fa1b5dab8c825ccc8d3f35e493437664425e5` 的 `routes/route4.json`。
 原始字节 SHA-256 为 `287fd4b3bedeefbff6c06853323d70684549789f509bfe64ec70ed6ba64ffeee`。
 任务文件保存在 `LIMA/OmniaBench/evaluation/data/routes/route4.json`；
@@ -47,12 +111,12 @@ RL 输入及来源清单保存在 `LIMA/data/rl/dag_s/{train.json,manifest.json}
   即使裁判额外输出错误的类别、分值或汇总，程序也只使用它的逐项判断和理由。
   审计保留原始响应、协议名 `judge_protocol` 和成功时的完整分数，兼容旧字段 `summary` 为空字符串。
   相同的逐项判断会产生相同的奖励。提示和重试条件会影响实际采纳的判断，跨协议比较请记录版本。
-- 首次全部有效时，每个训练步的裁判请求数为 `train_batch_size × rollout.n`。
+- 首次全部有效时，每个训练步的裁判请求数为本批非 Program 题数乘以 `rollout.n`。
   默认混合实验每步 64 × 8 = 512 次，40 步共 20,480 次，不含用户模拟、预检、短测及评测。
 - 裁判获得任务、初始/最终状态和实际交互证据；policy 的输入不包含 rubrics、源码及隐藏状态。
 - 使用原生系统提示、工具 schema 修补、工具参数处理及纯文本终止语义；
   工具名限制在该题公布的工具表内。模型一次输出多个调用时，按输出顺序执行。
-- 工具业务错误返回给 policy；无效模型格式、步数和 token 预算耗尽保留实际部分进度并评分。
+- 工具业务错误返回给 policy。无效模型格式、步数和 token 预算耗尽时，Rubric 任务保留实际部分进度并评分。
   不额外加入格式/长度惩罚，KL 使用 actor loss。
 - 每条轨迹累计最多 20 次工具执行错误，成功调用不清零：`invalid_action` 表示调用未公布的工具，
   或原生环境判定该动作为无效；`tool_exception` 表示原生环境捕获了执行异常
@@ -60,7 +124,7 @@ RL 输入及来源清单保存在 `LIMA/data/rl/dag_s/{train.json,manifest.json}
   标志也只计一次；该标志本身不能判定异常责任。
   普通 `success=false` 业务返回、合法重复调用、仅有 `dropped_arguments` 不计入。
   前 19 次错误照常反馈给 policy；第 20 次保留错误返回和最终状态，以 `MAX_TOOL_ERRORS`
-  截断当前轨迹，同批尚未执行的调用立即停止。仍按 rubric 评估实际进度，不强制零分或额外扣分。
+  截断当前轨迹，同批尚未执行的调用立即停止。Rubric 任务仍按实际进度评分，Program 未提交记 0 分。
   格式解析失败仍以 `MODEL_OUTPUT_ERROR` 立即结束，不使用该工具错误预算。
 - 环境进程异常、超时，或裁判重试预算耗尽，会明确报错并停止当前训练批次，
   不生成伪造的零分，也不偷偷丢弃同题组中的部分采样。
@@ -136,7 +200,7 @@ assistant 轮数；每次生成最多使用剩余总 token 预算，工具返回
 `MAX_RESPONSE_TOKENS` 结束，按已执行动作的实际状态评分，不向模型注入部分观察。
 
 `omniarl.max_env_steps=200` 与 OmniaBench 原生 FC 的步骤预算一致：每个完成的工具调用
-（包括未知工具、执行异常）计 1 步，提交给环境的文本动作（当前 DAG-S 的最终回复）也计 1 步。
+（包括未知工具、执行异常）计 1 步，提交给环境的文本动作（如 Solver 的最终方案）也计 1 步。
 同一条模型回复包含 N 个工具调用时逐个执行、逐个计步；例如已执行 199 步后收到 3 个调用，
 只执行第 1 个。初始化、读取快照和清理不计步。达到上限且环境尚未结束时，以
 `MAX_ENV_STEPS` 截断，仍按已有状态正常评分；最后一个允许的步骤若使环境正常结束，保留正常结束状态。
@@ -285,15 +349,15 @@ EnvFactory 的工具、管理器和 trace/state reward 未加入这个新仓库�
 ## 完整对话与混合 RL
 
 新入口为 `bash run_qwen3_8b_mixed.sh`，使用 `configs/mixed_grpo.yaml`。
-一次 rollout 覆盖完整任务：助手生成 → 工具执行或用户回复 → 助手继续，直到原生
-`###STOP###` 或预算耗尽。随后对实际状态与整段交互做一次 rubric 评分。
+一次 rollout 覆盖完整任务，直到助手提交最终回复、模拟用户发出 `###STOP###` 或预算耗尽。
+随后按所属领域计算终局奖励。
 STOP 只表示停止交互，不表示任务成功；部分完成仍可获得部分分数。
 旧 `run_qwen3_8b.sh` 和 `dag_s_grpo.yaml` 保持原有行为。
 
 ### 数据准备
 
-输入必须是包含 `env_class_code`、工具表、初始状态、任务目标及 rubrics 的完整 OmniaBench
-DAG 任务 JSON 数组。仅有任务索引或教师轨迹不能直接使用。用
+输入必须是包含环境代码及类名、工具表、初始状态和任务目标的完整 OmniaBench 任务 JSON 数组。
+Program 需要评分代码和标准答案，其他任务需要 rubrics。仅有任务索引或教师轨迹不能直接使用。用
 [`mix_rl_by_task.py --split-dir`](../../src/select/README.md#rl-按完整任务混合)
 在生成首句前确定两类任务的题数。默认题集保留 Route4 的 200 题，从 Route1 的 354 题中
 按 seed 42 无放回抽取 67 题。两条路线均用于训练，独立评测应排除这两条路线。
@@ -335,7 +399,7 @@ pool=../data/rl/omni_mixed/dag_s200_route1_67_seed42
 | 环境步骤 | 200；每个工具调用或助手对用户的一次文本动作计 1 步 |
 | 用户 API | 温度 0，关闭 thinking；不额外指定 max_tokens，沿用原生默认 |
 | 用户重试 | 首轮准备和后续每条回复各自最多 16 次请求（含首次），单次最多 180 秒，请求与退避合计最多 2400 秒，每 worker 并发 2 |
-| 终局 reward | 沿用原 rubric 的分值加权通过率，不加格式、长度或对话轮数 bonus |
+| 终局 reward | Program 用 Verifier，其余用原 rubric 的加权通过率，不加格式、长度或对话轮数 bonus |
 
 用户 API 在 rollout worker 中异步执行，工具环境仍是每条轨迹独立的进程；用户等待不占用
 工具 RPC 的 60 秒超时预算。原生用户提示与回复解析保持一致，`###STOP###` 仍由原生
@@ -346,7 +410,7 @@ conversation 环境判断。用户只接收助手的公开文本，不接收 thi
 工具错误累计 20 次才截断，成功不清零；普通业务 `success=false` 不计工具执行错误。
 因此尚未采用原生 agent 的格式纠错重试路径。8K 耗尽且无 EOS 时，不执行不完整动作，
 以 `MAX_TURN_TOKENS` 截断；完整的用户或工具观察无法容纳时，以 `MAX_RESPONSE_TOKENS`
-截断，审计保留观察全文，不给 actor 塞入半条观察。这些截断均按实际进度评分，不强制零分。
+截断，审计保留观察全文，不给 actor 塞入半条观察。Rubric 任务按实际进度评分，Program 未提交记 0 分。
 
 准备阶段生成首轮用户请求和训练时生成后续回复，都按每条回复独立计算上述预算。
 获得并发名额后开始计时。空回复、截断回复和临时 API 故障共用请求次数，成功即返回。
@@ -357,7 +421,7 @@ conversation 环境判断。用户只接收助手的公开文本，不接收 thi
 不伪造用户回复、不变成零分、不丢弃个别组内样本。
 
 只对 actor 实际采样的 tokens 设置 loss mask=1；用户和工具观察及新一轮模板前缀均为 0。
-历史 assistant tokens 原样保留，不重新编码。对话与非对话评分都使用 `rubric_decisions_v2`。
+历史 assistant tokens 原样保留，不重新编码。除 Program 外均使用 `rubric_decisions_v2`。
 对话评分提供完整公开对话（含首轮用户）、实际步骤与状态变化，避免旧摘要的观察截断丢掉用户约束。
 非对话评分证据格式保持原样。
 
@@ -379,8 +443,9 @@ conversation 环境判断。用户只接收助手的公开文本，不接收 thi
 
 混合脚本默认从 3:1 SFT 的 `checkpoint-11` 开始，实验名为
 `qwen3_8b_dag_s95_spbench32_sft_32k_rl_mixed_3to1`，日志写入 `logs/omni_mixed_rl/`。
-实际运行前核对 `MODEL_PATH` 和 `CUDA_VISIBLE_DEVICES`，设置三个 `OMNIARL_JUDGE_*`
-和三个 `OMNIARL_USER_*` 环境变量。可用独立实验名做两步验收。
+实际运行前核对 `MODEL_PATH` 和 `CUDA_VISIBLE_DEVICES`。训练或启用的验证集含 Rubric 任务时，
+设置三个 `OMNIARL_JUDGE_*` 环境变量。
+包含 Route1 时还需设置三个 `OMNIARL_USER_*` 环境变量。可用独立实验名做两步验收。
 
 ```bash
 EXPERIMENT_NAME=omni_mixed_3to1_smoke bash run_qwen3_8b_mixed.sh \
@@ -397,5 +462,10 @@ EXPERIMENT_NAME=omni_mixed_3to1_smoke bash run_qwen3_8b_mixed.sh \
 `tool_tokens`，以及用户模型的 API 调用数/总 token 数/耗时。`user_tokens` 仅统计实际注入
 actor response 的部分（含模板边界）；终局 STOP 只保留在审计，无下一轮生成时不注入。
 `user_api_tokens` 则统计在线用户服务的全部请求/响应消耗，首轮准备消耗不在此统计内。
-`summarize` 同时输出总体和 `by_interaction_mode` 的 reward、终止原因、token 用量及组内差异。
+`summarize` 同时输出总体、按交互模式（`by_interaction_mode`）和按领域（`by_domain`）
+的 reward、终止原因、token 用量及组内差异。`mean_reward` 覆盖全部已评分轨迹。
+`mean_rubric` 和 `mean_verifier` 分别只统计相应的任务。可用 `by_domain.program` 查看
+Program 的平均分、未提交数、解析失败数和 Verifier 异常数。训练阶段统一用 `score` 作为奖励。
+`rubric_score` 和 `verifier_score` 在不适用的轨迹中填 0 以对齐混合批次的字段，
+统计时需按 `is_program` 区分。
 用户 API 失败发生在评分前，会抛错而没有 scored 审计，不能将此汇总当作完整基础设施错误率。

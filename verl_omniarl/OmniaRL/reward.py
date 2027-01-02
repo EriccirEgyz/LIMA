@@ -1,4 +1,4 @@
-"""Terminal rubric reward with bounded requests and fail-closed judge errors."""
+"""Terminal Rubric and Program rewards with explicit grading failures."""
 
 from __future__ import annotations
 
@@ -12,10 +12,12 @@ from pathlib import Path
 from weakref import WeakKeyDictionary
 
 from OmniaRL.runtime import JudgeError, digest, load_runtime, retry_after_seconds, retry_delay_seconds, write_json
+from OmniaRL.tasks import DATA_SOURCES, task_domain
 
 _LIMITS = WeakKeyDictionary()
 _LOG = logging.getLogger(__name__)
 _JUDGE_PROTOCOL = "rubric_decisions_v2"
+_VERIFIER_PROTOCOL = "program_final_answer_v1"
 
 # Keep the native grading rules, but ask for decisions only. The standalone
 # OmniaBench evaluator still uses its original prompt and response schema.
@@ -231,21 +233,61 @@ async def judge_evidence(evidence: dict, request, *, attempts: int = 16, timeout
                      attempt_logs=logs)
 
 
+def program_grade(evidence: dict) -> dict:
+    """Distinguish missing/invalid submissions from failures of the trusted task verifier."""
+    result = evidence.get("verifier_eval")
+    if evidence["truncated"] or evidence["termination_reason"] != "USER_STOP":
+        return {"avg_result": 0.0, "submitted": False, "parse_success": False,
+                "verify_success": False, "error": "no_final_submission"}
+    if not isinstance(result, dict):
+        raise JudgeError(f"Program task {evidence['global_id']} has no verifier result after submission")
+    if result.get("parse_success") is False and result.get("error") == "no_candidate_answer_json_extracted":
+        return {"avg_result": 0.0, "submitted": True, "parse_success": False,
+                "verify_success": False, "error": result["error"]}
+    score = result.get("score")
+    if (result.get("parse_success") is not True or result.get("verify_success") is not True
+            or result.get("error") or type(score) not in (int, float) or not 0 <= score <= 1):
+        detail = result.get("error") or "invalid verifier result"
+        raise JudgeError(f"Program verifier failed for task {evidence['global_id']}: {detail}")
+    return {"avg_result": float(score), "submitted": True, "parse_success": True,
+            "verify_success": True, "error": None}
+
+
 async def compute_score(data_source, solution_str, ground_truth, extra_info, *, model=None, base_url=None,
                         timeout=180, attempts=16, total_timeout=2400, concurrency=2, max_tokens=8192,
                         audit_dir=None, **kwargs):
     del solution_str, ground_truth, kwargs
-    if data_source not in ("omniabench_dag_s", "omniabench_dag"):
+    if data_source not in DATA_SOURCES.values():
         raise ValueError(f"Unexpected reward data source: {data_source}")
     evidence = extra_info.get("omni_evidence")
     if not evidence:
         raise JudgeError("Structured environment evidence is missing")
-    required = {"task_text", "rubrics", "init_state", "final_state", "messages", "trajectory", "lang",
+    required = {"task_text", "init_state", "final_state", "messages", "trajectory", "lang",
                 "global_id", "rollout_id", "task_sha256", "termination_reason"}
+    required.add("verifier_eval" if data_source == DATA_SOURCES["program"] else "rubrics")
     if required - evidence.keys():
         raise JudgeError(f"Missing evidence fields: {sorted(required - evidence.keys())}")
-    if (data_source == "omniabench_dag") != (evidence.get("interaction_mode") == "conversation"):
-        raise JudgeError("Reward data source and interaction mode disagree")
+    conversation = evidence.get("interaction_mode") == "conversation"
+    try:
+        domain = task_domain(evidence, legacy_evidence="domain" not in evidence)
+    except ValueError as exc:
+        raise JudgeError(str(exc)) from exc
+    if (DATA_SOURCES[domain] != data_source or evidence.get("domain", domain) != domain
+            or (domain == "route1") != conversation):
+        raise JudgeError("Reward data source, task domain and interaction mode disagree")
+    audit_path = Path(audit_dir) / f"{evidence['rollout_id']}.json" if audit_dir else None
+    if domain == "program":
+        audit = {"evidence": evidence, "verifier_protocol": _VERIFIER_PROTOCOL}
+        try:
+            grade = program_grade(evidence)
+        except JudgeError as exc:
+            if audit_path:
+                write_json(audit_path, {**audit, "status": "verifier_error", "error": str(exc)})
+            raise
+        if audit_path:
+            write_json(audit_path, {**audit, "status": "scored", "grade": grade})
+        return _reward_metrics(evidence, domain, grade)
+
     model = model or os.environ.get("OMNIARL_JUDGE_MODEL")
     base_url = base_url or os.environ.get("OMNIARL_JUDGE_BASE_URL")
     api_key = os.environ.get("OMNIARL_JUDGE_API_KEY")
@@ -260,7 +302,6 @@ async def compute_score(data_source, solution_str, ground_truth, extra_info, *, 
     loop = asyncio.get_running_loop()
     limits = _LIMITS.setdefault(loop, {})
     semaphore = limits.setdefault(int(concurrency), asyncio.Semaphore(int(concurrency)))
-    audit_path = Path(audit_dir) / f"{evidence['rollout_id']}.json" if audit_dir else None
     try:
         async with semaphore:
             async with AsyncOpenAI(api_key=api_key, base_url=base_url, timeout=float(timeout), max_retries=0) as client:
@@ -285,25 +326,32 @@ async def compute_score(data_source, solution_str, ground_truth, extra_info, *, 
     if audit_path:
         write_json(audit_path, {"status": "scored", "evidence": evidence, "grade": grade,
                                "judge_model": model, "judge_protocol": _JUDGE_PROTOCOL})
+    return _reward_metrics(evidence, domain, grade)
+
+
+def _reward_metrics(evidence: dict, domain: str, grade: dict) -> dict:
+    # verl stacks the same numeric keys across every domain in a mixed batch.
+    program = domain == "program"
     score = float(grade["avg_result"])
     if not 0 <= score <= 1:
-        raise JudgeError("Normalized rubric score outside [0, 1]")
-    metrics = {"score": score, "rubric_score": score,
-               "full_success": float(all(item["passed"] for item in grade["items"])),
-               "judge_calls": grade["judge_meta"]["llm_calls"],
-               "judge_tokens": grade["judge_meta"]["total_tokens"],
-               "judge_seconds": grade["judge_meta"]["elapsed_seconds"]}
+        raise JudgeError("Normalized reward outside [0, 1]")
+    metrics = {"score": score, "rubric_score": 0.0 if program else score,
+               "verifier_score": score if program else 0.0, "is_program": float(program),
+               "full_success": float(score == 1.0 if program else all(item["passed"] for item in grade["items"])),
+               "judge_calls": 0 if program else grade["judge_meta"]["llm_calls"],
+               "judge_tokens": 0 if program else grade["judge_meta"]["total_tokens"],
+               "judge_seconds": 0.0 if program else grade["judge_meta"]["elapsed_seconds"]}
     for key in ("truncated", "tool_calls", "tool_errors", "assistant_turns", "observation_truncations",
                 "model_tokens", "prompt_tokens", "response_tokens"):
         metrics[key] = float(evidence[key])
     # Older audit records did not contain this counter; keep them usable without inventing a value.
     if "env_steps" in evidence:
         metrics["env_steps"] = float(evidence["env_steps"])
-    metrics["is_conversation"] = float(evidence.get("interaction_mode") == "conversation")
+    metrics["is_conversation"] = float(domain == "route1")
+    metrics["is_solver"] = float(domain == "solver")
     for key in ("user_turns", "user_tokens", "tool_tokens"):
         if key in evidence:
             metrics[key] = float(evidence[key])
-    # verl stacks reward metric keys across the entire mixed batch.
     # Non-conversational episodes make no user API calls, so these values are zero.
     for key in ("calls", "tokens", "seconds"):
         metrics[f"user_api_{key}"] = float(evidence.get("user_simulator", {}).get(key, 0))

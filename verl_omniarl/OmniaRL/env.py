@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import shutil
 import signal
@@ -13,11 +14,23 @@ from copy import deepcopy
 from pathlib import Path
 
 from OmniaRL.runtime import json_default, load_runtime
-from OmniaRL.tasks import normalize_task
+from OmniaRL.tasks import normalize_task, task_domain
 
 
 class EnvironmentError(RuntimeError):
     """An environment infrastructure failure; never convert this into reward zero."""
+
+
+def verify_submission(task: dict, content: str) -> dict:
+    """Run the native verifier inside the episode worker with just the submitted reply."""
+    load_runtime()
+    from result_evaluator import evaluate_verifier
+
+    result = evaluate_verifier(task, {"messages": [{"role": "assistant", "content": content}]})
+    if isinstance(result.get("score"), float) and not math.isfinite(result["score"]):
+        result.update(score=None, verify_success=False, error="Non-finite verifier score")
+    # The submitted text is already in the trajectory. Keep private grading inputs in the worker.
+    return {key: result[key] for key in ("parse_success", "verify_success", "score", "error") if key in result}
 
 
 class NativeSession:
@@ -31,6 +44,9 @@ class NativeSession:
         from omniabench_env.utils.env_util import _resolve_task_scoped_fs_root
 
         task = normalize_task(task)
+        domain = task_domain(task)
+        self.program = domain == "program"
+        self.verifier_eval = None
         self.conversation = task.get("interaction_mode") == "conversation"
         self.initial_user_message = task.get("initial_user_message")
         workspace = Path(workspace).resolve()
@@ -81,10 +97,16 @@ class NativeSession:
             def load_task_items(self):
                 return [deepcopy(task)]
 
+            def is_action_terminated(self, action):
+                if domain in ("solver", "program"):
+                    # Both domains end with an answer instead of the DAG-S completion phrase.
+                    return action["name"] == "chat_with_user"
+                return super().is_action_terminated(action)
+
             def calculate_reward(self, *args):
                 if not conversation:
                     return super().calculate_reward(*args)
-                # The shared terminal rubric hook is authoritative, not legacy checklist code.
+                # Dialogue reward is computed by the terminal rubric hook.
                 self.checklist_eval = {"count": 0, "avg_result": 0.0, "items": []}
                 return 0.0
 
@@ -121,6 +143,8 @@ class NativeSession:
         elif user_response is not None:
             raise ValueError("A non-conversational task cannot receive a simulated user reply")
         observation, _, terminated, truncated, info = self.env.step({"content": content})
+        if self.program and terminated and not truncated and info.get("termination_reason") == "USER_STOP":
+            self.verifier_eval = verify_submission(self.env.task_item, content)
         return self._step_result(observation, terminated, truncated, info)
 
     def snapshot(self) -> dict:
@@ -132,9 +156,11 @@ class NativeSession:
                       for step in self.env.trajectory]
         if self.conversation and trajectory:
             trajectory[0]["observation"] = {"type": "user", "content": self.initial_user_message}
-        return deepcopy({"init_state": self.env.init_state,
-                         "final_state": get_state_info(self.env.env_instance),
-                         "trajectory": trajectory, "env_steps": self.env_steps})
+        snapshot = {"init_state": self.env.init_state, "final_state": get_state_info(self.env.env_instance),
+                    "trajectory": trajectory, "env_steps": self.env_steps}
+        if self.program:
+            snapshot["verifier_eval"] = self.verifier_eval
+        return deepcopy(snapshot)
 
 
 class AsyncEnvSession:
@@ -153,11 +179,12 @@ class AsyncEnvSession:
         env = os.environ.copy()
         env["PYTHONPATH"] = str(repo) + os.pathsep + env.get("PYTHONPATH", "")
         env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
         try:
             self.process = await asyncio.create_subprocess_exec(
                 sys.executable, "-B", "-u", "-m", "OmniaRL.env_worker",
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                stderr=None, cwd=repo, env=env, limit=64 * 1024 * 1024, start_new_session=True,
+                stderr=None, cwd=repo, env=env, limit=64 * 1024 * 1024, start_new_session=os.name == "posix",
             )
             await self.request("reset", task=self.task, workspace=self.temporary.name, seed=self.seed)
             return self
@@ -194,12 +221,15 @@ class AsyncEnvSession:
                     await asyncio.wait_for(process.wait(), timeout=3)
                 except (Exception, asyncio.CancelledError):
                     try:
-                        os.killpg(process.pid, signal.SIGKILL)
+                        if os.name == "posix":
+                            os.killpg(process.pid, signal.SIGKILL)
+                        else:
+                            process.kill()
                     except ProcessLookupError:
                         pass
                     await process.wait()
         finally:
-            if process is not None:
+            if process is not None and os.name == "posix":
                 # Also reap any tool subprocesses left in this episode's private process group.
                 try:
                     os.killpg(process.pid, signal.SIGKILL)

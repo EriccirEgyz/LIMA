@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections import Counter
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -37,20 +38,18 @@ def validate_training(config):
     from transformers import AutoConfig, AutoTokenizer
 
     from OmniaRL.dataset import DagSDataset
+    from OmniaRL.tasks import load_tasks, task_domain
 
     source = check_source()
     model = config.actor_rollout_ref.model.path
     if not model or not Path(model).is_dir():
         raise ValueError("Set MODEL_PATH to the selected local SFT checkpoint")
-    missing = [key for key in ("OMNIARL_JUDGE_MODEL", "OMNIARL_JUDGE_BASE_URL", "OMNIARL_JUDGE_API_KEY")
-               if not os.environ.get(key)]
-    if missing:
-        raise ValueError(f"Missing explicit judge settings: {', '.join(missing)}")
     if not os.environ.get("CUDA_VISIBLE_DEVICES"):
         raise ValueError("Explicitly set CUDA_VISIBLE_DEVICES before starting training")
     if not config.actor_rollout_ref.rollout.free_cache_engine:
         raise ValueError("free_cache_engine must stay true for asynchronous rollout weight synchronization")
-    if config.trainer.val_before_train or config.trainer.test_freq > 0:
+    validation_enabled = config.trainer.val_before_train or config.trainer.test_freq > 0
+    if validation_enabled:
         if OmegaConf.to_container(config.data.train_files) == OmegaConf.to_container(config.data.val_files):
             raise ValueError("Validation cannot reuse the training task file; provide a separately audited split")
     hf_config = AutoConfig.from_pretrained(model, local_files_only=True)
@@ -69,10 +68,22 @@ def validate_training(config):
     mini_batch = int(config.actor_rollout_ref.actor.ppo_mini_batch_size)
     if batch % mini_batch:
         raise ValueError("Task batch size must be divisible by ppo_mini_batch_size")
+    domains = Counter(map(task_domain, dataset.tasks))
+    needs_judge = any(domain != "program" for domain in domains)
+    if validation_enabled:
+        validation_tasks = load_tasks(config.data.val_files)
+        validate_dialogue(validation_tasks, config.omniarl)
+        needs_judge = needs_judge or any(task_domain(task) != "program" for task in validation_tasks)
+    if needs_judge:
+        missing = [key for key in ("OMNIARL_JUDGE_MODEL", "OMNIARL_JUDGE_BASE_URL", "OMNIARL_JUDGE_API_KEY")
+                   if not os.environ.get(key)]
+        if missing:
+            raise ValueError(f"Missing explicit judge settings: {', '.join(missing)}")
     conversation = sum(t.get("interaction_mode") == "conversation" for t in dataset.tasks)
     batches, dropped = divmod(len(dataset), batch)
     print(f"Training pool: non_conversation={len(dataset) - conversation}, conversation={conversation}, "
           f"batches per epoch={batches}, tasks dropped per epoch={dropped}", flush=True)
+    print(f"Training domains: {dict(domains)}", flush=True)
     print(f"OmniaRL source: {source}; {len(dataset)} tasks; context={context}; "
           f"n={config.actor_rollout_ref.rollout.n}", flush=True)
 

@@ -4,9 +4,42 @@ from __future__ import annotations
 
 import json
 from copy import deepcopy
+from functools import lru_cache
 from pathlib import Path
 
-from OmniaRL.runtime import digest, load_runtime
+from OmniaRL.runtime import digest, load_runtime, runtime_path
+
+
+DATA_SOURCES = {"dag_s": "omniabench_dag_s", "route1": "omniabench_dag",
+                "solver": "omniabench_solver", "program": "omniabench_program"}
+
+
+@lru_cache(maxsize=1)
+def _task_routes(path: Path) -> dict[str, str]:
+    rows = json.loads(path.read_bytes())
+    routes = {str(row["global_id"]): row["route"] for row in rows}
+    if len(routes) != len(rows):
+        raise ValueError(f"Duplicate global_id in {path}")
+    return routes
+
+
+def task_domain(task: dict, *, legacy_evidence: bool = False) -> str:
+    """Use the selection registry without adding fields to frozen tasks or changing their hashes."""
+    gid = str(task["global_id"])
+    route = _task_routes(runtime_path().parent / "data/task_domain_map.json").get(gid)
+    conversation = task.get("interaction_mode") == "conversation"
+    if route is None and legacy_evidence and "route" not in task:
+        # Old rubric audits can contain local IDs that predate the route registry.
+        return "route1" if conversation else "dag_s"
+    if route not in ("route1", "route2", "route3", "route4") or task.get("route", route) != route:
+        raise ValueError(f"Task {gid} has an unknown or conflicting OmniaBench route")
+    if route in ("route2", "route3"):
+        domain = "solver" if route == "route2" else "program"
+        if conversation:
+            raise ValueError(f"{domain.title()} task {gid} must be non-conversational")
+        return domain
+    # Raw Route1 inputs are also loaded before prepare_dialogue freezes the first user turn.
+    return "route1" if conversation or route == "route1" else "dag_s"
 
 
 def normalize_task(item: dict) -> dict:
@@ -20,6 +53,7 @@ def normalize_task(item: dict) -> dict:
         raise ValueError("Task instruction is empty")
     if not isinstance(task["init_config"], dict):
         raise ValueError("init_config must be an object")
+    domain = task_domain(task)
     env = deepcopy(task.get("env_item") or {})
     for key, default in (("environment_introduction", ""), ("constraints_rules", []),
                          ("env_class_code", None), ("env_class_name", None)):
@@ -41,16 +75,21 @@ def normalize_task(item: dict) -> dict:
     names = [tool["function"]["name"] for tool in tools]
     if len(names) != len(set(names)):
         raise ValueError("Duplicate tool names")
-    load_runtime()
-    from result_evaluator import _extract_rubric_items, _normalize_rubric_items
+    if domain == "program":
+        code = task.get("verifier_code")
+        if not isinstance(code, str) or not code.strip() or not isinstance(task.get("ground_truth_answer"), dict):
+            raise ValueError(f"Program task {task['global_id']} needs verifier_code and a ground_truth_answer object")
+    else:
+        load_runtime()
+        from result_evaluator import _extract_rubric_items, _normalize_rubric_items
 
-    raw_rubrics = _extract_rubric_items(task, {})
-    rubrics = _normalize_rubric_items(raw_rubrics)
-    if not rubrics or len(rubrics) != len(raw_rubrics):
-        raise ValueError(f"Task {task['global_id']} has missing/invalid rubrics")
-    if len({r["tag"] for r in rubrics}) != len(rubrics) or any(not r["text"] for r in rubrics):
-        raise ValueError("Rubric tags must be unique and criteria nonempty")
-    task["rubrics"] = rubrics
+        raw_rubrics = _extract_rubric_items(task, {})
+        rubrics = _normalize_rubric_items(raw_rubrics)
+        if not rubrics or len(rubrics) != len(raw_rubrics):
+            raise ValueError(f"Task {task['global_id']} has missing/invalid rubrics")
+        if len({r["tag"] for r in rubrics}) != len(rubrics) or any(not r["text"] for r in rubrics):
+            raise ValueError("Rubric tags must be unique and criteria nonempty")
+        task["rubrics"] = rubrics
     task["env_item"] = env
     task["env_class_name"] = env["env_class_name"]
     task.setdefault("lang", "en")
@@ -72,7 +111,7 @@ def load_tasks(paths) -> list[dict]:
         paths = [paths]
     tasks, identifiers = [], set()
     for path in paths:
-        value = json.loads(Path(path).read_text())
+        value = json.loads(Path(path).read_bytes())
         if not isinstance(value, list):
             raise ValueError(f"Expected JSON array of complete tasks: {path}")
         for raw in value:
@@ -89,7 +128,8 @@ def load_tasks(paths) -> list[dict]:
 
 def public_prompt(task: dict) -> tuple[list[dict], list[dict]]:
     load_runtime()
-    from agent.system_prompt_util import (non_conversational_system_prompt, non_conversational_system_prompt_en,
+    from agent.system_prompt_util import (lima_rollout_prompt, non_conversational_system_prompt,
+                                         non_conversational_system_prompt_en,
                                          conversational_system_prompt, conversational_system_prompt_en)
     from agent.task_solve_agent import _fix_missing_items_in_tools
     from omniabench_env.base_env import OmniaBenchBaseEnv
@@ -97,10 +137,17 @@ def public_prompt(task: dict) -> tuple[list[dict], list[dict]]:
     env = task["env_item"]
     introduction = OmniaBenchBaseEnv.construct_env_introduction(None, env)
     conversation = task.get("interaction_mode") == "conversation"
+    domain = task_domain(task)
     if conversation:
         system = conversational_system_prompt_en if task.get("lang") == "en" else conversational_system_prompt
     else:
+        if domain == "route1":
+            raise ValueError("Prepare the Route1 initial user message with OmniaRL.prepare_dialogue first")
         system = non_conversational_system_prompt_en if task.get("lang") == "en" else non_conversational_system_prompt
+        if domain in ("solver", "program"):
+            system = lima_rollout_prompt(system, task["global_id"], task["lang"])
+            if "`Task Completed`" in system:
+                raise ValueError(f"No {domain} completion rule for task {task['global_id']}")
     if introduction:
         system += "\n\nThe following is an introduction to the current environment:\n" + introduction
     query = task["initial_user_message"] if conversation else task["task"]

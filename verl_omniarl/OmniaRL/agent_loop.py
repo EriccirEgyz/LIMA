@@ -13,7 +13,7 @@ from weakref import WeakKeyDictionary, WeakValueDictionary
 from verl.experimental.agent_loop.agent_loop import AgentLoopBase, AgentLoopOutput
 
 from OmniaRL.env import AsyncEnvSession
-from OmniaRL.tasks import public_prompt, task_fingerprint
+from OmniaRL.tasks import public_prompt, task_domain, task_fingerprint
 from OmniaRL.user_simulator import UserSimulator, UserSimulatorError
 
 _LIMITS = WeakKeyDictionary()
@@ -93,6 +93,7 @@ class DagSAgentLoop(AgentLoopBase):
         rollout = self.config.actor_rollout_ref.rollout
         template_kwargs = dict(self.config.data.get("apply_chat_template_kwargs", {}))
         task = deepcopy(kwargs["omni_task"])
+        domain = task_domain(task)
         conversation = task.get("interaction_mode") == "conversation"
         messages, tools = public_prompt(task)
         initial_ids = self.tokenizer.apply_chat_template(messages, tools=tools, add_generation_prompt=True,
@@ -100,7 +101,7 @@ class DagSAgentLoop(AgentLoopBase):
         if "raw_prompt_ids" in kwargs and list(kwargs["raw_prompt_ids"]) != initial_ids:
             raise ValueError("Dataset and rollout prompt tokenization disagree")
         if len(initial_ids) > int(rollout.prompt_length):
-            raise ValueError("DAG-S prompt exceeds configured prompt_length")
+            raise ValueError("OmniaRL prompt exceeds configured prompt_length")
         anchor = [{"role": "system", "content": ""}]
         prefix = self.tokenizer.apply_chat_template(anchor, tokenize=False, add_generation_prompt=False,
                                                      **template_kwargs)
@@ -147,9 +148,17 @@ class DagSAgentLoop(AgentLoopBase):
                 budget = remaining if max_turn_tokens is None else min(remaining, max_turn_tokens)
                 params = {**sampling_params, "max_new_tokens": budget}
                 start = time.monotonic()
-                output = await self.server_manager.generate(request_id=rollout_id, prompt_ids=list(context_ids),
-                                                            sampling_params=params)
-                metrics["generate_sequences"] += time.monotonic() - start
+                try:
+                    output = await self.server_manager.generate(request_id=rollout_id, prompt_ids=list(context_ids),
+                                                                sampling_params=params)
+                except asyncio.TimeoutError:
+                    # Only an existing Program trajectory can receive a missing-submission reward.
+                    if domain != "program" or not response_ids:
+                        raise
+                    reason, truncated = "TIMEOUT", True
+                    break
+                finally:
+                    metrics["generate_sequences"] += time.monotonic() - start
                 generated = list(output.token_ids)
                 if not generated:
                     reason, truncated = "MODEL_OUTPUT_ERROR", False
@@ -259,7 +268,8 @@ class DagSAgentLoop(AgentLoopBase):
             # No model decision exists to train on. This is a generation failure, not a zero-reward sample.
             raise RuntimeError("Rollout produced no sampled tokens")
         evidence = {
-            **snapshot, "messages": messages, "task_text": task["task"], "rubrics": task["rubrics"],
+            **snapshot, "messages": messages, "task_text": task["task"],
+            "domain": domain,
             "lang": task.get("lang", "en"), "global_id": str(task["global_id"]),
             "task_sha256": task_fingerprint(task), "rollout_id": rollout_id,
             "group_uid": str(kwargs.get("uid", "")),
@@ -271,6 +281,8 @@ class DagSAgentLoop(AgentLoopBase):
             "interaction_mode": task.get("interaction_mode", "non_conversation"),
             "user_turns": user_turns, "user_tokens": user_tokens, "tool_tokens": tool_tokens,
         }
+        if domain != "program":
+            evidence["rubrics"] = task["rubrics"]
         if simulator is not None:
             evidence["user_simulator"] = {
                 "model": simulator.model, "calls": simulator.calls, "tokens": simulator.tokens,

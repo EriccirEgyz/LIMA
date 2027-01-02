@@ -7,7 +7,7 @@ from copy import deepcopy
 import torch
 from torch.utils.data import Dataset
 
-from OmniaRL.tasks import load_tasks, prompt_tokens, public_prompt, task_fingerprint
+from OmniaRL.tasks import DATA_SOURCES, load_tasks, prompt_tokens, public_prompt, task_domain, task_fingerprint
 
 
 class DagSDataset(Dataset):
@@ -31,7 +31,7 @@ class DagSDataset(Dataset):
             self.tasks.append(task)
             self.encoded.append(ids)
         if self.filtered_ids:
-            print(f"DAG-S explicitly filtered overlong task IDs: {self.filtered_ids}", flush=True)
+            print(f"OmniaRL explicitly filtered overlong task IDs: {self.filtered_ids}", flush=True)
         if not self.tasks:
             raise ValueError("No tasks remain after prompt length validation")
 
@@ -46,6 +46,8 @@ class DagSDataset(Dataset):
         if pad_id is None:
             raise ValueError("Tokenizer needs a pad_token_id")
         messages, tools = public_prompt(task)
+        domain = task_domain(task)
+        reward = "verifier_terminal_reward" if domain == "program" else "rubric_terminal_reward"
         return {
             "input_ids": torch.tensor([pad_id] * pad + ids, dtype=torch.long),
             "attention_mask": torch.tensor([0] * pad + [1] * len(ids), dtype=torch.long),
@@ -53,8 +55,8 @@ class DagSDataset(Dataset):
             "raw_prompt": messages,
             "raw_prompt_ids": list(ids),
             "agent_name": "dag_s_agent",
-            "data_source": "omniabench_dag" if task.get("interaction_mode") == "conversation" else "omniabench_dag_s",
-            "reward_model": {"style": "rule", "ground_truth": "rubric_terminal_reward"},
+            "data_source": DATA_SOURCES[domain],
+            "reward_model": {"style": "rule", "ground_truth": reward},
             "extra_info": {"index": str(task["global_id"]), "task_sha256": task_fingerprint(task)},
             "index": str(task["global_id"]),
             "omni_task": task,
